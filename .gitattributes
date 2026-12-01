@@ -1,0 +1,2 @@
+install.sh text eol=lf
+run_sammie.sh text eol=lf
