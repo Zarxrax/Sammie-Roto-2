@@ -195,7 +195,7 @@ class MattingManager(core.CallbackMixin):
 # ---------------------------------------------------------------------------
 
 class MatAnyManager(MattingManager):
-    """Matting manager that uses the MatAnyone / MatAnyone2 model."""
+    """Matting manager that uses the MatAnyone / MatAnyone2 / MatAnyone-E model."""
 
     BACKEND = "matanyone"
 
@@ -210,7 +210,11 @@ class MatAnyManager(MattingManager):
         max_size = settings_mgr.get_session_setting("matany_res", 0)
         combined = settings_mgr.get_session_setting("matany_combined", False)
 
-        if matting_model == "MatAnyone2":
+        if matting_model == "MatAnyone-E":
+            checkpoint = "./checkpoints/matanyone_e.pth"
+            if not ensure_models("matanyone_e", parent=parent_window):
+                return False  # user cancelled or download failed
+        elif matting_model == "MatAnyone2":
             checkpoint = "./checkpoints/matanyone2.pth"
             if not ensure_models("matanyone2", parent=parent_window):
                 return False  # user cancelled or download failed

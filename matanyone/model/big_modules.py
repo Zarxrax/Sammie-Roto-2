@@ -269,6 +269,17 @@ class PixelFeatureFuser(nn.Module):
         return p16
 
 
+class DWConv(nn.Module):
+    # MatAnyone-E Lightweight Decoder: depthwise 3x3 (groups = in_dim) + pointwise 1x1, replacing a dense 3x3 GConv2d
+    def __init__(self, in_dim: int, out_dim: int):
+        super().__init__()
+        self.dw = GConv2d(in_dim, in_dim, kernel_size=3, padding=1, groups=in_dim, bias=False)
+        self.pw = GConv2d(in_dim, out_dim, kernel_size=1)
+
+    def forward(self, g: torch.Tensor) -> torch.Tensor:
+        return self.pw(self.dw(g))
+
+
 class MaskDecoder(nn.Module):
     def __init__(self, model_cfg):
         super().__init__()
@@ -288,6 +299,14 @@ class MaskDecoder(nn.Module):
         # newly add for alpha matte
         self.up_4_2 = MaskUpsampleBlock(up_dims[2], up_dims[3])
         self.up_2_1 = MaskUpsampleBlock(up_dims[3], up_dims[4])
+
+        # MatAnyone-E Lightweight Decoder: (enabled by model_cfg.lightweight_decoder) DWConv in up_16_8, up_8_4 and the sensory update
+        if getattr(model_cfg, 'lightweight_decoder', False):
+            self.up_16_8.out_conv.conv1 = DWConv(up_dims[0], up_dims[1])
+            self.up_16_8.out_conv.conv2 = DWConv(up_dims[1], up_dims[1])
+            self.up_8_4.out_conv.conv1 = DWConv(up_dims[1], up_dims[2])
+            self.up_8_4.out_conv.conv2 = DWConv(up_dims[2], up_dims[2])
+            self.sensory_update.transform = DWConv(sensory_dim * 2, sensory_dim * 3)
 
         self.pred_seg = nn.Conv2d(up_dims[-1], 1, kernel_size=3, padding=1)
         self.pred_mat = nn.Conv2d(up_dims[-1], 1, kernel_size=3, padding=1)

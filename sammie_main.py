@@ -464,8 +464,8 @@ class MattingTab(QWidget):
         
         model_label = QLabel("Model:")
         self.matany_model_combo = QComboBox()
-        self.matany_model_combo.addItems(["MatAnyone", "MatAnyone2", "VideoMaMa"])
-        self.matany_model_combo.setToolTip("VideoMaMa is higher quality but slower and uses more VRAM.")
+        self.matany_model_combo.addItems(["MatAnyone", "MatAnyone2", "MatAnyone-E","VideoMaMa"])
+        self.matany_model_combo.setToolTip("MatAnyone models are faster but lower quality.\nMatAnyone-E is the most efficient at higher resolutions.\nVideoMaMa is higher quality but slower and uses more VRAM.")
         self._update_instructions(self.matany_model_combo.currentText())
 
         res_label = QLabel("Internal Resolution:")
@@ -641,11 +641,11 @@ class MattingTab(QWidget):
     def _update_instructions(self, model):
         """Update the instructions based on the selected matting model"""
 
-        if model in ("MatAnyone", "MatAnyone2"):
+        if model in ("MatAnyone", "MatAnyone2", "MatAnyone-E"):
             instruction_content = """
             • Matting can be used to create mattes for objects with soft or poorly defined edges.<br>
-            • <b>Add points to at least one frame in the Segmentation tab</b>, then press Run Matting.<br>
             • The MatAnyone models are faster and require less VRAM than VideoMama, but may be less accurate.<br>
+            • <b>Add points to at least one frame in the Segmentation tab</b>, then press Run Matting.<br>
             • If you add points to multiple frames, matting will refresh at each keyframe, which may momentarily affect temporal stability.<br>
             • MatAnyone is free for non-commercial use, requires <a href="https://github.com/pq-yang/MatAnyone?tab=License-1-ov-file">permission for commercial use</a>.<br>
             """
@@ -713,8 +713,14 @@ class MattingTab(QWidget):
             self.overlap_combo.setVisible(False)
             self.chunk_label.setVisible(False)
             self.chunk_combo.setVisible(False)
-        else:
+        elif model == "MatAnyone-E":
             self.matany_model_combo.setCurrentIndex(2)
+            self.overlap_label.setVisible(False)
+            self.overlap_combo.setVisible(False)
+            self.chunk_label.setVisible(False)
+            self.chunk_combo.setVisible(False)
+        else:
+            self.matany_model_combo.setCurrentIndex(3)
             self.overlap_label.setVisible(True) # overlap setting is visible for VideoMaMa
             self.overlap_combo.setVisible(True)
             self.chunk_label.setVisible(True) # chunk setting is visible for VideoMaMa
@@ -2350,7 +2356,7 @@ class MainWindow(QMainWindow):
         """Run matting process"""
         self.settings_mgr.save_session_settings()
         count = len(self.point_manager.points)
-        matting_model = self.settings_mgr.get_session_setting("matany_model", "MatAnyone2")
+        matting_model = self.settings_mgr.get_session_setting("matany_model", "MatAnyone-E")
         combined=self.settings_mgr.get_session_setting("matany_combined", False)
 
         # Don't allow VideoMama on CPU

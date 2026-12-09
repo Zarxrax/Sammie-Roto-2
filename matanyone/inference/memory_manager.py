@@ -1,7 +1,7 @@
 import logging
 from typing import List, Dict
 import torch
-import cv2
+import torch.nn.functional as F
 
 from matanyone.inference.object_manager import ObjectManager
 from matanyone.inference.kv_memory_store import KeyValueMemoryStore
@@ -10,6 +10,13 @@ from matanyone.model.utils.memory_utils import *
 
 log = logging.getLogger()
 
+def smp_levels(h: int, w: int, spatial_budget: int = 4096) -> List[int]:
+    """MatAnyone-E SMP pyramid: the scales (s0, ..., 2, 1), where s0 is the smallest power of 2 whose
+    downsampled grid has at most spatial_budget locations (1080p -> [2, 1], 4K -> [4, 2, 1])."""
+    s = 2
+    while -(-h // s) * -(-w // s) > spatial_budget:
+        s *= 2
+    return [s >> i for i in range(s.bit_length())]
 
 class MemoryManager:
     """
@@ -20,6 +27,12 @@ class MemoryManager:
         self.sensory_dim = cfg.model.sensory_dim
         self.top_k = cfg.top_k
         self.chunk_size = cfg.chunk_size
+        smp = cfg.sparse_memory_propagation
+        self.smp_enabled = smp.enabled
+        self.smp_tau = smp.uncertainty_threshold
+        self.smp_rho = smp.memory_keep_ratio
+        self.smp_budget = smp.spatial_budget
+        self.smp_min_short_side = smp.min_short_side
 
         self.save_aux = cfg.save_aux
 
@@ -92,6 +105,68 @@ class MemoryManager:
                 uncert_mask = uncert_mask.flatten(start_dim=2).expand(-1, C, -1)
                 out = out * uncert_mask
             return out.view(bs, num_objects, C, -1)
+
+    def _down(self, x: torch.Tensor, s: int) -> torch.Tensor:
+        y = F.avg_pool2d(x.reshape(-1, 1, *x.shape[-2:]), s, s, ceil_mode=True)
+        return y.view(*x.shape[:-2], *y.shape[-2:])
+
+    def _down_memory(self, x: torch.Tensor, T: int, s: int) -> torch.Tensor:
+        y = F.avg_pool3d(x.reshape(-1, T, self.H, self.W), (1, s, s), (1, s, s), ceil_mode=True)
+        return y.view(*x.shape[:-1], -1)
+
+    def _up(self, x: torch.Tensor, r: int, h: int, w: int) -> torch.Tensor:
+        return x.repeat_interleave(r, dim=-2).repeat_interleave(r, dim=-1)[..., :h, :w]
+
+    def _memory_pruning(self, affinity_0, selected, T, r):
+        """Memory pruning: score each coarsest-level memory location by its largest affinity to the selected
+        queries, keep the top rho, and return the kept memory indices at the current scale (each coarsest
+        cell covers r x r locations)."""
+        hs, ws = selected.shape
+        cells = F.max_pool2d(selected[None].float(), r, r, ceil_mode=True).flatten().nonzero()[:, 0]
+        score = affinity_0[:, cells].max(dim=1).values
+        keep = torch.zeros_like(score, dtype=torch.bool)
+        keep[score.topk(max(1, round(score.numel() * self.smp_rho))).indices] = True
+        return self._up(keep.view(T, -(-hs // r), -(-ws // r)), r, hs, ws).flatten().nonzero()[:, 0]
+
+    def _sparse_memory_propagation(self, msk_value, memory_key, shrinkage, query_key, selection, pix_feat,
+                                   last_pix_feat, last_pred_mask, last_msk_value, network: MatAnyone,
+                                   h: int, w: int) -> torch.Tensor:
+        """Returns the memory readout (1 x num_objects x CV x h x w)."""
+        assert query_key.shape[0] == 1, 'Sparse Memory Propagation runs with batch size 1 (no flip_aug)'
+        T = memory_key.shape[-1] // self.HW
+        scales = smp_levels(self.H, self.W, self.smp_budget)
+        s0 = scales[0]
+        q_key, q_sel = query_key.view(1, -1, h, w), selection.view(1, -1, h, w)
+
+        # 1) low-resolution propagation: dense matching on the coarsest grid
+        affinity_0 = get_affinity(self._down_memory(memory_key, T, s0), self._down_memory(shrinkage, T, s0),
+                                  self._down(q_key, s0).flatten(2), self._down(q_sel, s0).flatten(2))
+        readout = self._readout(affinity_0, self._down_memory(msk_value, T, s0))
+        readout = readout.view(*readout.shape[:-1], -(-h // s0), -(-w // s0))
+
+        for s_prev, s in zip(scales, scales[1:]):
+            r = s_prev // s
+            hs, ws = -(-h // s), -(-w // s)
+            # 2) query pruning: refine only locations whose low-resolution uncertainty exceeds tau
+            uncert = network.pred_uncertainty(self._down(last_pix_feat, s_prev), self._down(pix_feat, s_prev), last_pred_mask,
+                                              readout[:, 0] - self._down(last_msk_value, s_prev)[:, 0])['prob']
+            selected = self._up(uncert[0, 0] > self.smp_tau, r, hs, ws)
+            readout = self._up(readout, r, hs, ws).contiguous()            # dense base: upsampled readout
+            idx = selected.flatten().nonzero()[:, 0]
+            if idx.numel() == 0:
+                continue
+            key, shr, val = (memory_key, shrinkage, msk_value) if s == 1 else \
+                (self._down_memory(memory_key, T, s), self._down_memory(shrinkage, T, s), self._down_memory(msk_value, T, s))
+            qk, qe = (self._down(q_key, s).flatten(2)[..., idx], self._down(q_sel, s).flatten(2)[..., idx]) if s > 1 else \
+                (query_key[..., idx], selection[..., idx])
+            # 3) memory pruning; a single-frame memory bank is small and is not pruned
+            if self.smp_rho < 1 and T > 1:
+                keep = self._memory_pruning(affinity_0[0], selected, T, s0 // s)
+                key, shr, val = key[..., keep], shr[..., keep], val[..., keep]
+            # 4) high-resolution propagation on the selected queries and the kept memory
+            affinity = do_softmax(get_similarity(key, shr, qk, qe), top_k=self.top_k, inplace=True)
+            readout.flatten(-2)[..., idx] = self._readout(affinity, val)
+        return readout
 
     def _get_mask_by_ids(self, mask: torch.Tensor, obj_ids: List[int]) -> torch.Tensor:
         # -1 because the mask does not contain the background channel
@@ -193,6 +268,8 @@ class MemoryManager:
         all_readout_mem = {}
         buckets = self.work_mem.buckets
         for bucket_id, bucket in buckets.items():
+            use_smp = (self.smp_enabled and min(self.H, self.W) * 16 >= self.smp_min_short_side
+                       and not (self.use_long_term and self.long_mem.engaged(bucket_id)))
             if self.use_long_term and self.long_mem.engaged(bucket_id):
                 # Use long-term memory
                 long_mem_size = self.long_mem.size(bucket_id)
@@ -221,16 +298,16 @@ class MemoryManager:
                 # no long-term memory
                 memory_key = self.work_mem.key[bucket_id]
                 shrinkage = self.work_mem.shrinkage[bucket_id]
-                similarity = get_similarity(memory_key, shrinkage, query_key, selection, uncert_mask=uncert_mask)
-
-                if self.use_long_term:
-                    affinity, usage = do_softmax(similarity,
-                                                 top_k=self.top_k,
-                                                 inplace=True,
-                                                 return_usage=True)
-                    self.work_mem.update_bucket_usage(bucket_id, usage)
-                else:
-                    affinity = do_softmax(similarity, top_k=self.top_k, inplace=True)
+                if not use_smp:
+                    similarity = get_similarity(memory_key, shrinkage, query_key, selection, uncert_mask=uncert_mask)
+                    if self.use_long_term:
+                        affinity, usage = do_softmax(similarity,
+                                                    top_k=self.top_k,
+                                                    inplace=True,
+                                                    return_usage=True)
+                        self.work_mem.update_bucket_usage(bucket_id, usage)
+                    else:
+                        affinity = do_softmax(similarity, top_k=self.top_k, inplace=True)
 
             if self.chunk_size < 1:
                 object_chunks = [bucket]
@@ -243,9 +320,13 @@ class MemoryManager:
                 this_sensory = self._get_sensory_by_ids(objects)
                 this_last_mask = self._get_mask_by_ids(last_mask, objects)
                 this_msk_value = self._get_visual_values_by_ids(objects)  # (1/2)*num_objects*C*N
-                visual_readout = self._readout(affinity,
-                                               this_msk_value, uncert_mask).view(bs, len(objects), self.CV, h, w)
-                
+                if use_smp:
+                    visual_readout = self._sparse_memory_propagation(
+                        this_msk_value, memory_key, shrinkage, query_key, selection, pix_feat, last_pix_feat,
+                        last_pred_mask, last_msk_value, network, h, w)
+                else:
+                    visual_readout = self._readout(affinity,
+                                                   this_msk_value, uncert_mask).view(bs, len(objects), self.CV, h, w)
                 uncert_output = network.pred_uncertainty(last_pix_feat, pix_feat, last_pred_mask, visual_readout[:,0]-last_msk_value[:,0])
 
                 if uncert_output is not None:
@@ -371,7 +452,6 @@ class MemoryManager:
             self.engaged = False
 
     def compress_features(self, bucket_id: int) -> None:
-        HW = self.HW
 
         # perform memory consolidation
         prototype_key, prototype_value, prototype_shrinkage = self.consolidation(

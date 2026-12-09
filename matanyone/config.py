@@ -115,6 +115,9 @@ class ModelConfig:
         default_factory=MaskEncoderConfig
     )
 
+    # MatAnyone-E lightweight decoder (depthwise-separable convs); must match the checkpoint
+    lightweight_decoder: bool = False
+
     pixel_pe_scale: int = 32
     pixel_pe_temperature: int = 128
 
@@ -132,6 +135,16 @@ class ModelConfig:
     mask_decoder: MaskDecoderConfig = field(
         default_factory=MaskDecoderConfig
     )
+
+
+@dataclass
+class SparseMemoryPropagationConfig:
+    # MatAnyone-E Sparse Memory Propagation (SMP)
+    enabled: bool = False  # MatAnyone-E weights: set True (see config_for_weights)
+    uncertainty_threshold: float = 0.15  # tau: query pruning refines only locations with low-res uncertainty > tau
+    memory_keep_ratio: float = 0.15      # rho: memory pruning keeps the top-rho fraction of the memory
+    spatial_budget: int = 4096           # the coarsest level has at most this many locations
+    min_short_side: int = 720            # inputs with a shorter side below this keep dense matching
 
 
 @dataclass
@@ -156,7 +169,40 @@ class MatAnyoneConfig:
 
     save_aux: bool = False
 
+    # MatAnyone-E
+    sparse_memory_propagation: SparseMemoryPropagationConfig = field(
+        default_factory=SparseMemoryPropagationConfig
+    )
+
     # Model configuration
     model: ModelConfig = field(
         default_factory=ModelConfig
     )
+
+
+def config_for_weights(state_dict, cfg: MatAnyoneConfig = None) -> MatAnyoneConfig:
+    """Return a config matching a checkpoint's architecture:
+    - lightweight decoder (MatAnyone-E, detected by the DWConv keys) -> SMP on as well
+    - mask decoder channel widths (up_dims), read from the checkpoint's tensor shapes
+      (MatAnyone-E uses (256, 128, 64, 32, 16); MatAnyone / 2 use (256, 128, 128, 64, 16))."""
+    cfg = cfg if cfg is not None else MatAnyoneConfig()
+    is_e = any('out_conv.conv1.dw.weight' in k for k in state_dict)
+    cfg.model.lightweight_decoder = is_e
+    cfg.sparse_memory_propagation.enabled = is_e
+
+    def find(suffix):
+        for k, v in state_dict.items():
+            if k.endswith(suffix):
+                return v
+        return None
+
+    dims = list(cfg.model.mask_decoder.up_dims)
+    for i in range(4):  # decoder_feat_proc.transforms.i maps ms_dims[i+1] -> up_dims[i]
+        w = find(f'decoder_feat_proc.transforms.{i}.weight')
+        if w is not None:
+            dims[i] = w.shape[0]
+    w = find('pred_mat.weight')
+    if w is not None:
+        dims[4] = w.shape[1]
+    cfg.model.mask_decoder.up_dims = tuple(dims)
+    return cfg
