@@ -489,6 +489,11 @@ MODEL_REGISTRY: "dict[str, DownloadSpec]" = {
         md5="b1d3cfbb7596ecf3b88391198427ca95",
         dest_dir="checkpoints",
     ),
+    "matanyone_e": DownloadSpec(
+        url="https://github.com/Shuyun-Wang/MatAnyone-E/releases/download/v1.0.0/matanyone_e.pth",
+        md5="0ec142a84f0b7f2ebc3dc15d383cd7f6",
+        dest_dir="checkpoints",
+    ),
     "minimax_transformer": DownloadSpec(
         url="https://huggingface.co/zibojia/minimax-remover/resolve/main/transformer/diffusion_pytorch_model.safetensors",
         md5="183c7a631e831f73f8da64c5c4d83e2f",

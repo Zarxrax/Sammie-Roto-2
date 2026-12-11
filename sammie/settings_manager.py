@@ -41,7 +41,7 @@ class ApplicationSettings:
     # MatAnyone Processing defaults
     default_matany_grow: int = 0
     default_matany_gamma: float = 1.0
-    default_matany_model: str = "MatAnyone2"
+    default_matany_model: str = "MatAnyone-E"
     default_matany_res: int = 720
     default_matany_overlap: int = 2
     default_matany_chunk: int = 16
@@ -116,8 +116,8 @@ class SessionSettings:
     # MatAnyone parameters
     matany_grow: int = 0
     matany_gamma: float = 1.0
-    matany_model: str = "MatAnyone2"
-    matany_res: int = 1080
+    matany_model: str = "MatAnyone-E"
+    matany_res: int = 720
     matany_overlap: int = 2
     matany_chunk: int = 16
     matany_combined: bool = False

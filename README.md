@@ -21,6 +21,8 @@ Sammie-Roto 2 is free and open source, but runs models produced by several exter
 
 [![Quick Start Video](https://img.youtube.com/vi/Ys_pxc2mmBQ/0.jpg)](https://www.youtube.com/watch?v=Ys_pxc2mmBQ)
 
+*This video does not cover new features and changes added since version 2.0
+
 ## Need more help? [Join the Discord](https://discord.gg/jb5qrFyGFF)!
 
 ### Installation
