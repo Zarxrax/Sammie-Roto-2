@@ -333,6 +333,29 @@ def has_combined_matte(frame_number):
     return os.path.exists(os.path.join(matting_dir, f"{frame_number:05d}", "0.png"))
 
 
+def frame_has_only_combined_matte(frame_number):
+    """
+    True if this frame's matting folder contains exactly one object PNG, and
+    that PNG is 0.png.
+
+    Combined matting saves the union of all objects as object 0 and deletes the
+    per-object files, so a frame with only 0.png is a combined-matte frame. A
+    real single-object matte that happens to be object 0 is treated the same
+    way; for one object that is equivalent to the combined result.
+    """
+    frame_dir = os.path.join(matting_dir, f"{frame_number:05d}")
+    if not os.path.isdir(frame_dir):
+        return False
+
+    object_ids = []
+    for filename in os.listdir(frame_dir):
+        stem, ext = os.path.splitext(filename)
+        if ext.lower() == '.png' and stem.isdigit():
+            object_ids.append(int(stem))
+
+    return len(object_ids) == 1 and object_ids[0] == 0
+
+
 def load_masks_for_frame(frame_number, points, return_combined=True, object_id_filter=None, folder=None):
     """
     Load masks for a frame, returning either individual masks or a combined mask.
