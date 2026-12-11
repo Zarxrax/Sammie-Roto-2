@@ -635,6 +635,127 @@ def _get_display_mask(frame_number, points, object_id_filter, folder, postproces
     return postprocess_fn(mask)
 
 
+def _split_combined_matte_voronoi(
+    alpha,
+    target_mask,
+    other_masks,
+    seam_feather=2.5,
+    max_radius_ratio=0.05,
+    min_radius=32.0,
+    radius_falloff=8.0,
+):
+    """Split a combined matte using a bounded, soft-seam Voronoi gate."""
+    if not np.any(target_mask):
+        return np.zeros_like(alpha, dtype=np.uint8)
+
+    dist_target = cv2.distanceTransform((target_mask == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    h, w = alpha.shape[:2]
+    max_radius = max(min_radius, max_radius_ratio * max(h, w))
+    reach_weight = np.clip((max_radius - dist_target) / radius_falloff, 0.0, 1.0)
+
+    non_empty_others = [m for m in other_masks if np.any(m)]
+    if non_empty_others:
+        other_union = np.zeros_like(target_mask, dtype=np.uint8)
+        for m in non_empty_others:
+            other_union = np.maximum(other_union, m)
+        dist_other = cv2.distanceTransform((other_union == 0).astype(np.uint8), cv2.DIST_L2, 5)
+        voronoi_weight = np.clip(((dist_other - dist_target) / seam_feather) + 0.5, 0.0, 1.0)
+        gate = voronoi_weight * reach_weight
+    else:
+        gate = reach_weight
+
+    split = alpha.astype(np.float32) * gate
+    return np.clip(split, 0, 255).astype(np.uint8)
+
+
+def _get_matting_display_mask(frame_number, points, object_id_filter):
+    """
+    Load a matting mask for a frame, optionally restricted to one object.
+
+    - No filter / All Objects: return the combined matte as before.
+    - Per-object matte exists: use it directly.
+    - Only a combined matte (object 0) exists: split its soft alpha using a
+      bounded, soft-seam Voronoi gate built from the objects' segmentation masks
+      so outer matting detail is preserved while neighbours stay excluded.
+    """
+    if object_id_filter is None or object_id_filter == -1:
+        return _get_display_mask(
+            frame_number, points, None, core.matting_dir, core.apply_matany_postprocessing
+        )
+
+    point_ids = {p['object_id'] for p in points if 'object_id' in p}
+    frame_dir = os.path.join(core.matting_dir, f"{frame_number:05d}")
+    combined_path = os.path.join(frame_dir, "0.png")
+    object_path = os.path.join(frame_dir, f"{object_id_filter}.png")
+    has_combined = os.path.exists(combined_path)
+    has_object = os.path.exists(object_path)
+
+    # A real per-object matte is always preferred. 0.png needs special
+    # handling because in a combined run it is the only matte, even when 0 is
+    # a real point object whose own matte was overwritten by the union.
+    if has_object:
+        if object_id_filter != 0:
+            mask = cv2.imread(object_path, cv2.IMREAD_GRAYSCALE)
+            return core.apply_matany_postprocessing(mask) if mask is not None else None
+
+        if 0 not in point_ids:
+            # Synthetic combined matte (also used by the EXR combined layer).
+            mask = cv2.imread(object_path, cv2.IMREAD_GRAYSCALE)
+            return core.apply_matany_postprocessing(mask) if mask is not None else None
+
+        only_combined = core.frame_has_only_combined_matte(frame_number)
+        if not (only_combined and len(point_ids) > 1):
+            # A real object 0 in a per-object run, or the only object.
+            mask = cv2.imread(object_path, cv2.IMREAD_GRAYSCALE)
+            return core.apply_matany_postprocessing(mask) if mask is not None else None
+        # Combined run with a real object 0: split it by its own mask below.
+    else:
+        if not has_combined or object_id_filter not in point_ids:
+            return None
+
+        only_combined = core.frame_has_only_combined_matte(frame_number)
+
+        # Single object: the combined matte already is that object's matte.
+        if only_combined and len(point_ids) <= 1:
+            combined = cv2.imread(combined_path, cv2.IMREAD_GRAYSCALE)
+            return core.apply_matany_postprocessing(combined) if combined is not None else None
+
+        # If 0 is a real object, only treat 0.png as combined when this frame
+        # contains no per-object files. Otherwise 0.png is object 0's matte.
+        if 0 in point_ids and not only_combined:
+            return None
+
+    if not has_combined:
+        return None
+
+    combined = cv2.imread(combined_path, cv2.IMREAD_GRAYSCALE)
+    if combined is None:
+        return None
+
+    seg_path = os.path.join(core.mask_dir, f"{frame_number:05d}", f"{object_id_filter}.png")
+    if not os.path.exists(seg_path):
+        return None
+    segmentation = cv2.imread(seg_path, cv2.IMREAD_GRAYSCALE)
+    if segmentation is None:
+        return None
+
+    # Apply matting postprocessing first, then split with a bounded, soft-seam
+    # Voronoi gate so outer detail (hair/halos) is preserved while neighbours
+    # and distant matte artifacts stay excluded.
+    alpha = core.apply_matany_postprocessing(combined)
+    target_mask = core.apply_mask_postprocessing(segmentation)
+    other_masks = []
+    for other_id in point_ids:
+        if other_id == object_id_filter:
+            continue
+        other_path = os.path.join(core.mask_dir, f"{frame_number:05d}", f"{other_id}.png")
+        if os.path.exists(other_path):
+            other_seg = cv2.imread(other_path, cv2.IMREAD_GRAYSCALE)
+            if other_seg is not None:
+                other_masks.append(core.apply_mask_postprocessing(other_seg))
+    return _split_combined_matte_voronoi(alpha, target_mask, other_masks)
+
+
 def _maybe_antialias_mask(mask_3channel, view_options):
     """
     Apply the smoothing model to a 3-channel mask if antialiasing is enabled
@@ -761,7 +882,7 @@ def _handle_segmentation_alpha_view(frame_number, view_options, points, return_n
 
 def _handle_matting_matte_view(frame_number, view_options, points, return_numpy=False, object_id_filter=None):
     """Handle Matting-Matte view"""
-    mask = _get_display_mask(frame_number, points, object_id_filter, core.matting_dir, core.apply_matany_postprocessing)
+    mask = _get_matting_display_mask(frame_number, points, object_id_filter)
     if mask is None:
         return None
 
@@ -779,7 +900,7 @@ def _handle_matting_bgcolor_view(frame_number, view_options, points, return_nump
     if image is None:
         return None
 
-    mask = _get_display_mask(frame_number, points, object_id_filter, core.matting_dir, core.apply_matany_postprocessing)
+    mask = _get_matting_display_mask(frame_number, points, object_id_filter)
     if mask is None:
         return _convert_to_qpixmap(image) if not return_numpy else image
 
@@ -798,7 +919,7 @@ def _handle_matting_alpha_view(frame_number, view_options, points, return_numpy=
     if image is None:
         return None
 
-    mask = _get_display_mask(frame_number, points, object_id_filter, core.matting_dir, core.apply_matany_postprocessing)
+    mask = _get_matting_display_mask(frame_number, points, object_id_filter)
     if mask is None:
         return _convert_to_qpixmap(image) if not return_numpy else image
 

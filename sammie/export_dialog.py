@@ -198,6 +198,10 @@ class ExportDialog(QDialog):
         # Object selection
         self.object_id_combo = QComboBox()
         self.object_id_combo.addItem("All Objects", -1)
+        self.object_id_combo.setToolTip(
+            "For Matting output types, selecting one object while only a combined "
+            "matte exists extracts that object using its segmentation mask."
+        )
         self.object_id_combo.currentIndexChanged.connect(self._update_filename_preview)
         settings_layout.addRow("Export Object:", self.object_id_combo)
         
@@ -816,32 +820,54 @@ class ExportDialog(QDialog):
     
     # === Helper Methods ===
     
+    def _get_point_object_ids(self) -> list:
+        """Object IDs currently present in the point manager."""
+        if self.parent_window and hasattr(self.parent_window, 'point_manager'):
+            points = self.parent_window.point_manager.get_all_points()
+            if points:
+                return sorted(set(point['object_id'] for point in points))
+        return []
+
     def _get_available_object_ids(self) -> list:
-            """Get list of available object IDs.
-            For matting output types, reads from the matting directory on disk so
-            the list reflects what was actually matted (e.g. a single combined object).
-            For all other output types, reads from point_manager as usual.
-            """
-            output_type = self.output_type_combo.currentText()
-            if output_type in ('Matting-Matte', 'Matting-Alpha', 'Matting-BGcolor'):
-                return self._get_matting_object_ids()
-            if self.parent_window and hasattr(self.parent_window, 'point_manager'):
-                points = self.parent_window.point_manager.get_all_points()
-                if points:
-                    return sorted(set(point['object_id'] for point in points))
-            return []
-    
+        """Get list of available object IDs.
+
+        For matting output types, reads from the matting directory on disk so
+        the list reflects what was actually matted. When a combined matte
+        exists (saved as object 0), the point object IDs are added as well so
+        they can be exported by splitting the combined matte with their
+        segmentation masks.
+        """
+        output_type = self.output_type_combo.currentText()
+        if output_type in ('Matting-Matte', 'Matting-Alpha', 'Matting-BGcolor'):
+            matte_ids = self._get_matting_object_ids()
+            if not matte_ids:
+                return []
+
+            if 0 in matte_ids:
+                point_ids = self._get_point_object_ids()
+                all_ids = set(matte_ids) | set(point_ids)
+                # 0.png is the synthetic combined matte when there is no real
+                # object 0. "All Objects" still exports the combined matte.
+                if 0 not in point_ids:
+                    all_ids.discard(0)
+                return sorted(all_ids)
+
+            return matte_ids
+
+        return self._get_point_object_ids()
+
     def _get_matting_object_ids(self) -> list:
-        """Get object IDs that have matting output on disk.
-        If the user is exporting between in/out markers, only frame folders
-        within that range are considered, so the result reflects what was
-        actually matted in the relevant section of the video.
+        """Get all object IDs that have matting output on disk.
+
+        Scans every frame folder in the export range and unions the IDs, so an
+        object is not missed just because the first frame folder contains only
+        a subset of the objects.
         """
         from sammie import core
         matting_dir = core.matting_dir
         if not os.path.exists(matting_dir):
             return []
- 
+
         # Determine frame range to search
         in_point = None
         out_point = None
@@ -849,12 +875,13 @@ class ExportDialog(QDialog):
             settings_mgr = self.parent_window.settings_mgr
             in_point = settings_mgr.get_session_setting("in_point", None)
             out_point = settings_mgr.get_session_setting("out_point", None)
- 
+
+        object_ids = set()
         for frame_dirname in sorted(os.listdir(matting_dir)):
             frame_dir = os.path.join(matting_dir, frame_dirname)
             if not os.path.isdir(frame_dir):
                 continue
- 
+
             # If in/out range is set, skip frames outside it
             if in_point is not None and out_point is not None:
                 try:
@@ -863,12 +890,10 @@ class ExportDialog(QDialog):
                         continue
                 except ValueError:
                     continue
- 
-            ids = [
-                int(os.path.splitext(f)[0])
-                for f in os.listdir(frame_dir)
-                if f.endswith('.png') and os.path.splitext(f)[0].isdigit()
-            ]
-            if ids:
-                return sorted(ids)
-        return []
+
+            for filename in os.listdir(frame_dir):
+                stem, ext = os.path.splitext(filename)
+                if ext.lower() == '.png' and stem.isdigit():
+                    object_ids.add(int(stem))
+
+        return sorted(object_ids)
