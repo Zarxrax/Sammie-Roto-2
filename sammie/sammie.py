@@ -639,12 +639,14 @@ def _split_combined_matte_voronoi(
     alpha,
     target_mask,
     other_masks,
-    seam_feather=2.5,
-    max_radius_ratio=0.05,
-    min_radius=32.0,
-    radius_falloff=8.0,
+    seam_feather=2.0,
+    max_radius_ratio=0.025,
+    min_radius=20.0,
+    radius_falloff=6.0,
+    connect_radius=6.0,
+    connect_alpha_thresh=2,
 ):
-    """Split a combined matte using a bounded, soft-seam Voronoi gate."""
+    """Gate/split a matte using a bounded, soft-seam Voronoi gate and prune disconnected leaks."""
     if not np.any(target_mask):
         return np.zeros_like(alpha, dtype=np.uint8)
 
@@ -661,11 +663,23 @@ def _split_combined_matte_voronoi(
         dist_other = cv2.distanceTransform((other_union == 0).astype(np.uint8), cv2.DIST_L2, 5)
         voronoi_weight = np.clip(((dist_other - dist_target) / seam_feather) + 0.5, 0.0, 1.0)
         gate = voronoi_weight * reach_weight
+        # Strictly exclude non-overlapping neighbour interior so feathering cannot bleed in.
+        gate[(other_union > 0) & (target_mask == 0)] = 0.0
     else:
         gate = reach_weight
 
-    split = alpha.astype(np.float32) * gate
-    return np.clip(split, 0, 255).astype(np.uint8)
+    gated = np.clip(alpha.astype(np.float32) * gate, 0, 255).astype(np.uint8)
+
+    # Prune disconnected leaked components that are not anchored near the target mask.
+    num_labels, labels = cv2.connectedComponents(
+        (gated > connect_alpha_thresh).astype(np.uint8), connectivity=8
+    )
+    if num_labels > 1:
+        kept = np.zeros(num_labels, dtype=bool)
+        kept[0] = True
+        kept[np.unique(labels[dist_target <= connect_radius])] = True
+        gated[~kept[labels]] = 0
+    return gated
 
 
 def _get_matting_display_mask(frame_number, points, object_id_filter):
@@ -673,10 +687,9 @@ def _get_matting_display_mask(frame_number, points, object_id_filter):
     Load a matting mask for a frame, optionally restricted to one object.
 
     - No filter / All Objects: return the combined matte as before.
-    - Per-object matte exists: use it directly.
-    - Only a combined matte (object 0) exists: split its soft alpha using a
-      bounded, soft-seam Voronoi gate built from the objects' segmentation masks
-      so outer matting detail is preserved while neighbours stay excluded.
+    - Real point object (per-object matte or combined matte): apply matting
+      postprocessing, then gate with a bounded, soft-seam Voronoi gate and
+      connected-component leak pruning built from the segmentation masks.
     """
     if object_id_filter is None or object_id_filter == -1:
         return _get_display_mask(
@@ -690,59 +703,46 @@ def _get_matting_display_mask(frame_number, points, object_id_filter):
     has_combined = os.path.exists(combined_path)
     has_object = os.path.exists(object_path)
 
-    # A real per-object matte is always preferred. 0.png needs special
-    # handling because in a combined run it is the only matte, even when 0 is
-    # a real point object whose own matte was overwritten by the union.
+    # Preserve synthetic combined matte (e.g., EXR combined layer) when 0 is not a point object.
+    if has_object and object_id_filter == 0 and 0 not in point_ids:
+        mask = cv2.imread(object_path, cv2.IMREAD_GRAYSCALE)
+        return core.apply_matany_postprocessing(mask) if mask is not None else None
+
+    # Backward compatibility if a stray per-object matte exists without points.
+    if object_id_filter not in point_ids:
+        if has_object and object_id_filter != 0:
+            mask = cv2.imread(object_path, cv2.IMREAD_GRAYSCALE)
+            return core.apply_matany_postprocessing(mask) if mask is not None else None
+        return None
+
     if has_object:
+        raw_matte = cv2.imread(object_path, cv2.IMREAD_GRAYSCALE)
         if object_id_filter != 0:
-            mask = cv2.imread(object_path, cv2.IMREAD_GRAYSCALE)
-            return core.apply_matany_postprocessing(mask) if mask is not None else None
-
-        if 0 not in point_ids:
-            # Synthetic combined matte (also used by the EXR combined layer).
-            mask = cv2.imread(object_path, cv2.IMREAD_GRAYSCALE)
-            return core.apply_matany_postprocessing(mask) if mask is not None else None
-
-        only_combined = core.frame_has_only_combined_matte(frame_number)
-        if not (only_combined and len(point_ids) > 1):
-            # A real object 0 in a per-object run, or the only object.
-            mask = cv2.imread(object_path, cv2.IMREAD_GRAYSCALE)
-            return core.apply_matany_postprocessing(mask) if mask is not None else None
-        # Combined run with a real object 0: split it by its own mask below.
+            is_per_object_matte = True
+        else:
+            only_combined = core.frame_has_only_combined_matte(frame_number)
+            is_per_object_matte = not (only_combined and len(point_ids) > 1)
     else:
-        if not has_combined or object_id_filter not in point_ids:
+        if not has_combined:
             return None
-
         only_combined = core.frame_has_only_combined_matte(frame_number)
-
-        # Single object: the combined matte already is that object's matte.
-        if only_combined and len(point_ids) <= 1:
-            combined = cv2.imread(combined_path, cv2.IMREAD_GRAYSCALE)
-            return core.apply_matany_postprocessing(combined) if combined is not None else None
-
-        # If 0 is a real object, only treat 0.png as combined when this frame
-        # contains no per-object files. Otherwise 0.png is object 0's matte.
         if 0 in point_ids and not only_combined:
             return None
+        raw_matte = cv2.imread(combined_path, cv2.IMREAD_GRAYSCALE)
+        is_per_object_matte = False
 
-    if not has_combined:
+    if raw_matte is None:
         return None
 
-    combined = cv2.imread(combined_path, cv2.IMREAD_GRAYSCALE)
-    if combined is None:
-        return None
+    alpha = core.apply_matany_postprocessing(raw_matte)
 
     seg_path = os.path.join(core.mask_dir, f"{frame_number:05d}", f"{object_id_filter}.png")
     if not os.path.exists(seg_path):
-        return None
+        return alpha if is_per_object_matte else None
     segmentation = cv2.imread(seg_path, cv2.IMREAD_GRAYSCALE)
     if segmentation is None:
-        return None
+        return alpha if is_per_object_matte else None
 
-    # Apply matting postprocessing first, then split with a bounded, soft-seam
-    # Voronoi gate so outer detail (hair/halos) is preserved while neighbours
-    # and distant matte artifacts stay excluded.
-    alpha = core.apply_matany_postprocessing(combined)
     target_mask = core.apply_mask_postprocessing(segmentation)
     other_masks = []
     for other_id in point_ids:
