@@ -23,14 +23,11 @@ from concurrent.futures import ThreadPoolExecutor
 from tqdm import tqdm
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QProgressDialog, QApplication
+from sammie import core
 
-# Resolve absolute path of file back to project root folder
-utils_dir = os.path.dirname(os.path.abspath(__file__))
-project_root = os.path.abspath(os.path.join(utils_dir, ".."))
-
-frames_dir = os.path.join(project_root, "temp", "frames")
-mask_dir = os.path.join(project_root, "temp", "masks")
-backup_dir = os.path.join(project_root, "temp", "masks_backup")
+frames_dir = core.frames_dir
+mask_dir = core.mask_dir
+backup_dir = core.backup_dir
 
 BLOCK_PX_1080 = 8        # block edge in pixels at 1080p; scaled to the actual height
 LO_RATIO = 0.4           # lo = hi * LO_RATIO (mpdecimate's defaults are ~0.42)
@@ -56,13 +53,12 @@ def load_frame_entry(frame_number):
     """Reduces one frame and its masks to {"blocks": float16 grid of block-mean
     luma, "objects": {matte file name: uint8 grid of that object's coverage of
     each block (0-255)}}. Objects with an empty mask are left out. Returns None
-    if the frame has no masks (checked before the expensive PNG decode) or its
-    image can't be read."""
+    if the frame has no masks or its image can't be read."""
     mask_folder = os.path.join(mask_dir, frame_number)
     mattes = sorted(os.listdir(mask_folder)) if os.path.isdir(mask_folder) else []
     if not mattes:
         return None
-    frame = cv2.imread(os.path.join(frames_dir, frame_number + ".png"), cv2.IMREAD_GRAYSCALE)
+    frame = cv2.imread(os.path.join(frames_dir, f"{frame_number}.{core.get_frame_extension()}"), cv2.IMREAD_GRAYSCALE)
     if frame is None:
         return None
 
@@ -291,7 +287,8 @@ def replace_similar_matte_frames(parent_window, sensitivity=1.0, result_info=Non
         print("No masks directory found.\nPlease track objects first.")
         return False
 
-    frame_numbers = sorted((os.path.splitext(f)[0] for f in os.listdir(frames_dir) if f.endswith(".png")),
+    frame_ext = core.get_frame_extension()
+    frame_numbers = sorted((os.path.splitext(f)[0] for f in os.listdir(frames_dir) if f.endswith("." + frame_ext)),
                            key=lambda x: (0, int(x), x) if x.isdecimal() else (1, 0, x))
 
     # If a backup exists, deduplication has run before: restore the originals so
