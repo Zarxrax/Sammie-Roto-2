@@ -111,6 +111,10 @@ class SettingsDialog(QDialog):
         self.default_border_spin = QSpinBox()
         self.default_border_spin.setRange(0, 10)
         proc_layout.addRow("Default Border Fix:", self.default_border_spin)
+
+        self.default_close_gaps_spin = QSpinBox()
+        self.default_close_gaps_spin.setRange(0, 20)
+        proc_layout.addRow("Default Close Gaps:", self.default_close_gaps_spin)
         
         self.default_grow_spin = QSpinBox()
         self.default_grow_spin.setRange(-20, 20)
@@ -223,6 +227,7 @@ class SettingsDialog(QDialog):
         self.default_holes_spin.setValue(app_settings.default_holes)
         self.default_dots_spin.setValue(app_settings.default_dots)
         self.default_border_spin.setValue(app_settings.default_border_fix)
+        self.default_close_gaps_spin.setValue(app_settings.default_close_gaps)
         self.default_grow_spin.setValue(app_settings.default_grow)
         
         self.default_matany_gamma_spin.setValue(app_settings.default_matany_gamma)
@@ -252,6 +257,7 @@ class SettingsDialog(QDialog):
         app_settings.default_holes = self.default_holes_spin.value()
         app_settings.default_dots = self.default_dots_spin.value()
         app_settings.default_border_fix = self.default_border_spin.value()
+        app_settings.default_close_gaps = self.default_close_gaps_spin.value()
         app_settings.default_grow = self.default_grow_spin.value()
         app_settings.default_matany_gamma = self.default_matany_gamma_spin.value()
         app_settings.default_matany_grow = self.default_matany_grow_spin.value()

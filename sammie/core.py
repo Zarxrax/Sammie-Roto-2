@@ -573,6 +573,171 @@ def apply_border_fix(mask, border_size):
     )
 
 
+def close_inter_object_gaps(masks_dict, gap_size):
+    """
+    Close small background gaps between different segmented objects and assign
+    each filled pixel to the nearest object via Voronoi distance partitioning.
+
+    Only pixels that lie inside the morphological closing of the union AND
+    have (dist_nearest + dist_second_nearest) <= gap_size + 1.5 are filled,
+    which prevents filling concavities within a single object.
+    """
+    if gap_size <= 0 or len(masks_dict) < 2:
+        return masks_dict
+
+    non_empty = [(oid, m) for oid, m in masks_dict.items() if m is not None and np.any(m)]
+    if len(non_empty) < 2:
+        return masks_dict
+
+    union = np.zeros_like(non_empty[0][1], dtype=np.uint8)
+    for _, m in non_empty:
+        union = np.maximum(union, m)
+
+    r = (gap_size + 1) // 2
+    k = 2 * r + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    closed_union = cv2.morphologyEx(union, cv2.MORPH_CLOSE, kernel)
+    candidates = (closed_union > 0) & (union == 0)
+    if not np.any(candidates):
+        return masks_dict
+
+    ys, xs = np.where(candidates)
+    h, w = union.shape[:2]
+    pad = gap_size + 2
+    y0 = max(0, int(ys.min()) - pad)
+    y1 = min(h, int(ys.max()) + pad + 1)
+    x0 = max(0, int(xs.min()) - pad)
+    x1 = min(w, int(xs.max()) + pad + 1)
+
+    roi_shape = (y1 - y0, x1 - x0)
+    min1_dist = np.full(roi_shape, np.inf, dtype=np.float32)
+    min2_dist = np.full(roi_shape, np.inf, dtype=np.float32)
+    min1_idx = np.full(roi_shape, -1, dtype=np.int32)
+
+    for idx, (_, mask) in enumerate(non_empty):
+        dist = cv2.distanceTransform((mask[y0:y1, x0:x1] == 0).astype(np.uint8), cv2.DIST_L2, 5)
+        better1 = dist < min1_dist
+        better2 = (~better1) & (dist < min2_dist)
+        min2_dist = np.where(better1, min1_dist, np.where(better2, dist, min2_dist))
+        min1_dist = np.where(better1, dist, min1_dist)
+        min1_idx = np.where(better1, idx, min1_idx)
+
+    fill_mask = candidates[y0:y1, x0:x1] & ((min1_dist + min2_dist) <= (gap_size + 1.5))
+    if not np.any(fill_mask):
+        return masks_dict
+
+    result = dict(masks_dict)
+    for idx, (oid, mask) in enumerate(non_empty):
+        assign = fill_mask & (min1_idx == idx)
+        if np.any(assign):
+            updated = mask.copy()
+            roi_view = updated[y0:y1, x0:x1]
+            roi_view[assign] = 255
+            result[oid] = updated
+
+    return result
+
+
+def apply_multi_mask_postprocessing(masks_dict):
+    """
+    Apply segmentation postprocessing across a dict of {object_id: mask}
+    so inter-object gap closing runs before shrink/grow.
+    """
+    if not masks_dict:
+        return {}
+
+    settings_mgr = get_settings_manager()
+    holes = settings_mgr.get_session_setting("holes", 0)
+    dots = settings_mgr.get_session_setting("dots", 0)
+    border_fix = settings_mgr.get_session_setting("border_fix", 0)
+    close_gaps = settings_mgr.get_session_setting("close_gaps", 0)
+    grow = settings_mgr.get_session_setting("grow", 0)
+
+    processed = {}
+    for oid, mask in masks_dict.items():
+        if mask is None:
+            continue
+        m = mask
+        if holes > 0:
+            m = fill_small_holes(m, holes)
+        if dots > 0:
+            m = remove_small_dots(m, dots)
+        if border_fix > 0:
+            m = apply_border_fix(m, border_fix)
+        processed[oid] = m
+
+    if close_gaps > 0 and len(processed) >= 2:
+        processed = close_inter_object_gaps(processed, close_gaps)
+
+    if grow != 0:
+        processed = {oid: grow_shrink(m, grow) for oid, m in processed.items()}
+
+    return processed
+
+
+def load_postprocessed_masks_for_frame(
+    frame_number, object_ids=None, return_combined=True, object_id_filter=None, folder=None
+):
+    """
+    Load segmentation masks for a frame and apply session postprocessing,
+    including inter-object gap closing across sibling masks when enabled.
+    """
+    if folder is None:
+        folder = mask_dir
+
+    frame_dir = os.path.join(folder, f"{frame_number:05d}")
+    settings_mgr = get_settings_manager()
+    close_gaps = settings_mgr.get_session_setting("close_gaps", 0)
+
+    discovered_ids = []
+    if os.path.isdir(frame_dir):
+        for filename in sorted(os.listdir(frame_dir)):
+            stem, ext = os.path.splitext(filename)
+            if ext.lower() == ".png" and stem.isdigit():
+                discovered_ids.append(int(stem))
+
+    requested_ids = list(dict.fromkeys(object_ids)) if object_ids is not None else discovered_ids
+
+    if close_gaps > 0:
+        load_ids = list(dict.fromkeys(discovered_ids + requested_ids))
+        raw_masks = {}
+        for oid in load_ids:
+            mask_path = os.path.join(frame_dir, f"{oid}.png")
+            if os.path.exists(mask_path):
+                m = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+                if m is not None:
+                    raw_masks[oid] = m
+        processed = apply_multi_mask_postprocessing(raw_masks)
+    else:
+        if object_id_filter is not None:
+            load_ids = [object_id_filter] if (object_ids is None or object_id_filter in requested_ids) else []
+        else:
+            load_ids = requested_ids
+
+        processed = {}
+        for oid in load_ids:
+            mask_path = os.path.join(frame_dir, f"{oid}.png")
+            if os.path.exists(mask_path):
+                m = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+                if m is not None:
+                    processed[oid] = apply_mask_postprocessing(m)
+
+    if object_id_filter is not None:
+        return processed.get(object_id_filter)
+
+    selected = [processed[oid] for oid in requested_ids if oid in processed]
+    if not selected:
+        return None if return_combined else {}
+
+    if return_combined:
+        combined = selected[0].copy()
+        for m in selected[1:]:
+            combined = np.maximum(combined, m)
+        return combined
+
+    return {oid: processed[oid] for oid in requested_ids if oid in processed}
+
+
 def change_gamma(mask, gamma_value):
     inv_gamma = 1.0 / gamma_value
     table = np.array([((i / 255.0) ** inv_gamma) * 255 for i in range(256)]).astype("uint8")

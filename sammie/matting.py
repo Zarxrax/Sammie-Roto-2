@@ -89,28 +89,25 @@ class MattingManager(core.CallbackMixin):
             tuple: (mask_tensor, original_size) or (None, None) if failed
         """
         if combine_ids:
-            union_mask, _ = core.load_combined_mask(frame_number, combine_ids)
+            union_mask = core.load_postprocessed_masks_for_frame(
+                frame_number, combine_ids, return_combined=True
+            )
             if union_mask is None or not np.any(union_mask):
                 print(f"Combined mask is blank or missing for frame {frame_number}")
                 return None, None
             original_size = union_mask.shape[1::-1]
-            union_mask = core.apply_mask_postprocessing(union_mask)
             mask = self._resize_image(union_mask, mask=True)
             mask = torch.tensor(mask, dtype=torch.float32, device=device)
             return mask, original_size
 
-        mask_filename = os.path.join(core.mask_dir, f"{frame_number:05d}", f"{object_id}.png")
-        if not os.path.exists(mask_filename):
-            print(f"Mask not found for object {object_id} at frame {frame_number}: {mask_filename}")
-            return None, None
-
-        mask = cv2.imread(mask_filename, cv2.IMREAD_GRAYSCALE)
+        mask = core.load_postprocessed_masks_for_frame(
+            frame_number, [object_id], return_combined=True, object_id_filter=object_id
+        )
         if mask is None or not np.any(mask):
-            print(f"Mask is blank or invalid for object {object_id} at frame {frame_number}")
+            print(f"Mask is blank, missing, or invalid for object {object_id} at frame {frame_number}")
             return None, None
 
         original_size = mask.shape[1::-1]
-        mask = core.apply_mask_postprocessing(mask)
         mask = self._resize_image(mask, mask=True)
         mask = torch.tensor(mask, dtype=torch.float32, device=device)
 
@@ -877,27 +874,20 @@ class VideoMaMaManager(MattingManager):
  
             # Load mask — union across all combine_ids in memory, or single object from disk
             if combine_ids:
-                union_mask = None
-                for oid in combine_ids:
-                    mask_path = os.path.join(core.mask_dir, f"{frame_num:05d}", f"{oid}.png")
-                    if not os.path.exists(mask_path):
-                        continue
-                    m = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
-                    if m is None:
-                        continue
-                    union_mask = m if union_mask is None else np.maximum(union_mask, m)
+                union_mask = core.load_postprocessed_masks_for_frame(
+                    frame_num, combine_ids, return_combined=True
+                )
                 if union_mask is not None:
-                    union_mask = core.apply_mask_postprocessing(union_mask)
                     if crop_rect is not None:
                         union_mask = core.apply_crop(union_mask, crop_rect)
                     mask = cv2.resize(union_mask, (resized_w, resized_h), interpolation=cv2.INTER_NEAREST)
                 else:
                     mask = np.zeros((resized_h, resized_w), dtype=np.uint8)
             else:
-                mask_path = os.path.join(core.mask_dir, f"{frame_num:05d}", f"{object_id}.png")
-                if os.path.exists(mask_path):
-                    mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
-                    mask = core.apply_mask_postprocessing(mask)
+                mask = core.load_postprocessed_masks_for_frame(
+                    frame_num, [object_id], return_combined=True, object_id_filter=object_id
+                )
+                if mask is not None:
                     if crop_rect is not None:
                         mask = core.apply_crop(mask, crop_rect)
                     mask = cv2.resize(mask, (resized_w, resized_h), interpolation=cv2.INTER_NEAREST)

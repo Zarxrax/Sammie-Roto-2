@@ -700,9 +700,19 @@ def _handle_segmentation_edit_view(frame_number, view_options, points, return_nu
         return _convert_to_qpixmap(image)
 
 
+def _get_segmentation_display_mask(frame_number, points, object_id_filter):
+    """Load and postprocess segmentation masks (including inter-object gap closing)."""
+    object_ids = list(dict.fromkeys(p['object_id'] for p in points if 'object_id' in p))
+    if not object_ids:
+        return None
+    return core.load_postprocessed_masks_for_frame(
+        frame_number, object_ids, return_combined=True, object_id_filter=object_id_filter
+    )
+
+
 def _handle_segmentation_matte_view(frame_number, view_options, points, return_numpy=False, object_id_filter=None):
     """Handle Segmentation-Matte view"""
-    mask = _get_display_mask(frame_number, points, object_id_filter, core.mask_dir, core.apply_mask_postprocessing)
+    mask = _get_segmentation_display_mask(frame_number, points, object_id_filter)
     if mask is None:
         return None
 
@@ -721,7 +731,7 @@ def _handle_segmentation_bgcolor_view(frame_number, view_options, points, return
     if image is None:
         return None
 
-    mask = _get_display_mask(frame_number, points, object_id_filter, core.mask_dir, core.apply_mask_postprocessing)
+    mask = _get_segmentation_display_mask(frame_number, points, object_id_filter)
     if mask is None:
         return _convert_to_qpixmap(image) if not return_numpy else image
 
@@ -743,7 +753,7 @@ def _handle_segmentation_alpha_view(frame_number, view_options, points, return_n
     if image is None:
         return None
 
-    mask = _get_display_mask(frame_number, points, object_id_filter, core.mask_dir, core.apply_mask_postprocessing)
+    mask = _get_segmentation_display_mask(frame_number, points, object_id_filter)
     if mask is None:
         return _convert_to_qpixmap(image) if not return_numpy else image
 
@@ -816,11 +826,9 @@ def _handle_object_removal_view(frame_number, view_options, points, return_numpy
     if image is None:
         return None
 
-    mask = core.load_masks_for_frame(frame_number, points, return_combined=True, object_id_filter=object_id_filter)
+    mask = _get_segmentation_display_mask(frame_number, points, object_id_filter)
     if mask is None:
         return None
-
-    mask = core.apply_mask_postprocessing(mask)
 
     settings_mgr = get_settings_manager()
     grow = settings_mgr.get_session_setting("inpaint_grow", 0)
@@ -904,20 +912,24 @@ def draw_points(image, frame_number, points, highlighted_points=None):
 
 def apply_postprocessing_to_display(image, frame_number, points, view_options, object_id_filter=None, preview_mask=None, preview_object_id=None):
     """Apply postprocessing to masks and draw them on the image for display"""
+    settings_mgr = get_settings_manager()
+    close_gaps = settings_mgr.get_session_setting("close_gaps", 0)
+    load_filter = None if (close_gaps > 0 and object_id_filter is not None) else object_id_filter
     raw_masks = core.load_masks_for_frame(
-        frame_number, points, return_combined=False, object_id_filter=object_id_filter
+        frame_number, points, return_combined=False, object_id_filter=load_filter
     )
 
-    if raw_masks:
-        processed_masks = {
-            object_id: core.apply_mask_postprocessing(mask) for object_id, mask in raw_masks.items()
-        }
-    else:
-        processed_masks = {}
-
-    # Substitute the preview mask for the selected object if provided
     if preview_mask is not None and preview_object_id is not None:
-        processed_masks[preview_object_id] = core.apply_mask_postprocessing(preview_mask)
+        if load_filter is None or load_filter == preview_object_id:
+            raw_masks[preview_object_id] = preview_mask
+
+    processed_masks = core.apply_multi_mask_postprocessing(raw_masks) if raw_masks else {}
+    if object_id_filter is not None:
+        processed_masks = (
+            {object_id_filter: processed_masks[object_id_filter]}
+            if object_id_filter in processed_masks
+            else {}
+        )
 
     if view_options.get("show_masks", True):
         image = draw_masks(image, processed_masks)
