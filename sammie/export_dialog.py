@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QFileDialog, QProgressDialog, QMessageBox
 )
 from PySide6.QtCore import Qt
-from sammie.core import VideoInfo
+from sammie.core import VideoInfo, COMBINED_OBJECT_ID, matte_stem, matted_frame_numbers, list_matte_ids
 from sammie.gui_widgets import show_message_dialog
 from sammie.export_formats import FormatRegistry, ExportSettings
 from sammie.export_workers import VideoExportWorker, SequenceExportWorker, get_sequence_offset, sequence_frame_filename
@@ -39,7 +39,9 @@ class ExportPathManager:
         now = datetime.datetime.now()
         
         # Handle object name/ID
-        if object_id is not None and object_id != -1:
+        if object_id == COMBINED_OBJECT_ID:
+            sanitized_object_name = obj_id_str = matte_stem(object_id)
+        elif object_id is not None and object_id != -1:
             object_names = self.settings_mgr.get_session_setting("object_names", {})
             raw_object_name = object_names.get(str(object_id), "")
             if not raw_object_name.strip():
@@ -332,11 +334,21 @@ class ExportDialog(QDialog):
         self._update_filename_preview()
     
     def _repopulate_object_combo(self):
-        """Repopulate the object selection combo based on the current output type."""
+        """
+        Repopulate the object selection combo based on the current output type.
+
+        The first entry (-1) exports the union of everything. When the only matte on disk
+        is a combined matte, that union *is* the combined matte, so the entry is labelled
+        "Combined" and there are no separate per-object entries.
+        """
+        object_ids = self._get_available_object_ids()
+        combined_only = object_ids == [COMBINED_OBJECT_ID]
+
         self.object_id_combo.clear()
-        self.object_id_combo.addItem("All Objects", -1)
-        for obj_id in self._get_available_object_ids():
-            self.object_id_combo.addItem(f"Object {obj_id}", obj_id)
+        self.object_id_combo.addItem("Combined" if combined_only else "All Objects", -1)
+        for obj_id in object_ids:
+            if obj_id != COMBINED_OBJECT_ID:
+                self.object_id_combo.addItem(f"Object {obj_id}", obj_id)
 
     def _update_ui_for_format(self):
         """Update UI controls based on current format"""
@@ -819,7 +831,8 @@ class ExportDialog(QDialog):
     def _get_available_object_ids(self) -> list:
             """Get list of available object IDs.
             For matting output types, reads from the matting directory on disk so
-            the list reflects what was actually matted (e.g. a single combined object).
+            the list reflects what was actually matted. A combined matte shows up
+            as the pseudo object COMBINED_OBJECT_ID.
             For all other output types, reads from point_manager as usual.
             """
             output_type = self.output_type_combo.currentText()
@@ -837,11 +850,6 @@ class ExportDialog(QDialog):
         within that range are considered, so the result reflects what was
         actually matted in the relevant section of the video.
         """
-        from sammie import core
-        matting_dir = core.matting_dir
-        if not os.path.exists(matting_dir):
-            return []
- 
         # Determine frame range to search
         in_point = None
         out_point = None
@@ -850,25 +858,13 @@ class ExportDialog(QDialog):
             in_point = settings_mgr.get_session_setting("in_point", None)
             out_point = settings_mgr.get_session_setting("out_point", None)
  
-        for frame_dirname in sorted(os.listdir(matting_dir)):
-            frame_dir = os.path.join(matting_dir, frame_dirname)
-            if not os.path.isdir(frame_dir):
-                continue
- 
+        for frame_num in matted_frame_numbers():
             # If in/out range is set, skip frames outside it
             if in_point is not None and out_point is not None:
-                try:
-                    frame_num = int(frame_dirname)
-                    if frame_num < in_point or frame_num > out_point:
-                        continue
-                except ValueError:
+                if frame_num < in_point or frame_num > out_point:
                     continue
- 
-            ids = [
-                int(os.path.splitext(f)[0])
-                for f in os.listdir(frame_dir)
-                if f.endswith('.png') and os.path.splitext(f)[0].isdigit()
-            ]
+
+            ids = list_matte_ids(frame_num)
             if ids:
-                return sorted(ids)
+                return ids
         return []
