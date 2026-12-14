@@ -324,36 +324,69 @@ def load_base_frame(frame_number):
         return None
 
 
+# Combined matting (the "Combine All Objects" option) saves its single matte under
+# its own filename instead of borrowing an object ID, so it can never collide with
+# a real object (SAM2 object IDs are allowed to be 0).
+COMBINED_MATTE_NAME = "combined"
+
+# Pseudo object ID used by the viewer/export code to request the combined matte
+# explicitly. -1 already means "all objects" in the export code, so use -2.
+COMBINED_OBJECT_ID = -2
+
+
+def object_label(object_id):
+    """Human-readable label for an object ID, for progress text and messages."""
+    return "combined matte" if object_id == COMBINED_OBJECT_ID else f"object {object_id}"
+
+
+def matte_stem(object_id):
+    """File name stem for an object's mask/matte: '<id>', or 'combined' for the combined matte."""
+    return COMBINED_MATTE_NAME if object_id == COMBINED_OBJECT_ID else str(object_id)
+
+
+def matte_filename(object_id):
+    """File name of an object's mask/matte: '<id>.png', or 'combined.png' for the combined matte."""
+    return f"{matte_stem(object_id)}.png"
+
+
+def combined_matte_path(frame_number):
+    """Path of the combined matte for a frame (the file may not exist)."""
+    return os.path.join(matting_dir, f"{frame_number:05d}", matte_filename(COMBINED_OBJECT_ID))
+
+
 def has_combined_matte(frame_number):
-    """
-    True if a combined matte (saved as object 0) exists on disk for this frame.
-    Combined matting writes its single matte as matting/<frame>/0.png even when
-    0 is not one of the point object IDs.
-    """
-    return os.path.exists(os.path.join(matting_dir, f"{frame_number:05d}", "0.png"))
+    """True if a combined matte (matting/<frame>/combined.png) exists on disk for this frame."""
+    return os.path.exists(combined_matte_path(frame_number))
 
 
-def frame_has_only_combined_matte(frame_number):
-    """
-    True if this frame's matting folder contains exactly one object PNG, and
-    that PNG is 0.png.
+def matted_frame_numbers():
+    """Sorted frame numbers that have a matting folder on disk."""
+    if not os.path.isdir(matting_dir):
+        return []
+    return sorted(
+        int(name) for name in os.listdir(matting_dir)
+        if name.isdigit() and os.path.isdir(os.path.join(matting_dir, name))
+    )
 
-    Combined matting saves the union of all objects as object 0 and deletes the
-    per-object files, so a frame with only 0.png is a combined-matte frame. A
-    real single-object matte that happens to be object 0 is treated the same
-    way; for one object that is equivalent to the combined result.
+
+def list_matte_ids(frame_number):
+    """
+    Object IDs that have a matte on disk for a frame, sorted. The combined matte is
+    reported as COMBINED_OBJECT_ID.
     """
     frame_dir = os.path.join(matting_dir, f"{frame_number:05d}")
     if not os.path.isdir(frame_dir):
-        return False
-
-    object_ids = []
-    for filename in os.listdir(frame_dir):
-        stem, ext = os.path.splitext(filename)
-        if ext.lower() == '.png' and stem.isdigit():
-            object_ids.append(int(stem))
-
-    return len(object_ids) == 1 and object_ids[0] == 0
+        return []
+    ids = []
+    for f in os.listdir(frame_dir):
+        stem, ext = os.path.splitext(f)
+        if ext.lower() != ".png":
+            continue
+        if stem.isdigit():
+            ids.append(int(stem))
+        elif stem == COMBINED_MATTE_NAME:
+            ids.append(COMBINED_OBJECT_ID)
+    return sorted(ids)
 
 
 def load_masks_for_frame(frame_number, points, return_combined=True, object_id_filter=None, folder=None):
@@ -364,7 +397,8 @@ def load_masks_for_frame(frame_number, points, return_combined=True, object_id_f
         frame_number (int): Frame number to load masks for
         points (list): List of point dictionaries containing object_id information
         return_combined (bool): If True, return single combined mask. If False, return dict of individual masks.
-        object_id_filter (int): only load masks for a specific object id
+        object_id_filter (int): only load masks for a specific object id. Pass
+            COMBINED_OBJECT_ID to load only the combined matte (matting folder only).
         folder: which mask folder to get images from; defaults to mask_dir
 
     Returns:
@@ -377,10 +411,9 @@ def load_masks_for_frame(frame_number, points, return_combined=True, object_id_f
     # Get unique object IDs from points
     object_ids = list(set(p['object_id'] for p in points if 'object_id' in p))
 
-    # Combined matting saves its single matte as object 0, which may not be one of
-    # the point object IDs. Make it visible to the lookup even if there are no points for object 0.
-    if object_ids and folder == matting_dir and 0 not in object_ids and has_combined_matte(frame_number):
-        object_ids.append(0)
+    # The combined matte is not tied to any point object; treat it as one more entry.
+    if object_ids and folder == matting_dir and has_combined_matte(frame_number):
+        object_ids.append(COMBINED_OBJECT_ID)
 
     # Filter by specific object ID if requested
     if object_id_filter is not None:
@@ -393,7 +426,7 @@ def load_masks_for_frame(frame_number, points, return_combined=True, object_id_f
 
     # Load each mask file
     for object_id in object_ids:
-        mask_filename = os.path.join(folder, f"{frame_number:05d}", f"{object_id}.png")
+        mask_filename = os.path.join(folder, f"{frame_number:05d}", matte_filename(object_id))
         if os.path.exists(mask_filename):
             mask = cv2.imread(mask_filename, cv2.IMREAD_GRAYSCALE)
             if mask is not None:

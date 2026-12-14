@@ -129,6 +129,12 @@ if __name__ == "__main__":
     # Parse command line arguments first
     file_to_load = parse_arguments()
 
+    # Make relative paths (temp/, checkpoints/, settings, logs) resolve against the app
+    # folder no matter where we were launched from. Resolve any file argument first.
+    if file_to_load:
+        file_to_load = os.path.abspath(file_to_load)
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
     try:
         if os.name == 'nt':
             import ctypes

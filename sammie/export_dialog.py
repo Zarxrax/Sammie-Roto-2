@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QFileDialog, QProgressDialog, QMessageBox
 )
 from PySide6.QtCore import Qt
-from sammie.core import VideoInfo
+from sammie.core import VideoInfo, COMBINED_OBJECT_ID, matte_stem, matted_frame_numbers, list_matte_ids
 from sammie.gui_widgets import show_message_dialog
 from sammie.export_formats import FormatRegistry, ExportSettings
 from sammie.export_workers import VideoExportWorker, SequenceExportWorker, get_sequence_offset, sequence_frame_filename
@@ -39,7 +39,9 @@ class ExportPathManager:
         now = datetime.datetime.now()
         
         # Handle object name/ID
-        if object_id is not None and object_id != -1:
+        if object_id == COMBINED_OBJECT_ID:
+            sanitized_object_name = obj_id_str = matte_stem(object_id)
+        elif object_id is not None and object_id != -1:
             object_names = self.settings_mgr.get_session_setting("object_names", {})
             raw_object_name = object_names.get(str(object_id), "")
             if not raw_object_name.strip():
@@ -109,6 +111,7 @@ class ExportDialog(QDialog):
         self.progress_dialog = None
         self.path_manager = ExportPathManager(parent.settings_mgr) if parent else None
         self.current_format = None
+        self._available_object_ids = []
         
         self.setWindowTitle("Export Video")
         self.setModal(True)
@@ -231,6 +234,7 @@ class ExportDialog(QDialog):
         # In/Out points
         self.use_inout_checkbox = QCheckBox("Export only between in/out markers")
         self.use_inout_checkbox.setChecked(True)
+        self.use_inout_checkbox.toggled.connect(self._repopulate_object_combo)
         settings_layout.addRow("", self.use_inout_checkbox)
         
         layout.addWidget(settings_group)
@@ -336,11 +340,23 @@ class ExportDialog(QDialog):
         self._update_filename_preview()
     
     def _repopulate_object_combo(self):
-        """Repopulate the object selection combo based on the current output type."""
+        """
+        Repopulate the object selection combo based on the current output type.
+
+        The first entry (-1) exports the union of everything. When a combined matte
+        exists, that union *is* the combined matte, so the entry is labelled
+        "Combined"; the individual objects are listed after it and are split out of
+        the combined matte on export.
+        """
+        # Cached for the filename preview, which runs on every keystroke; scanning
+        # the matting folders is too slow for that.
+        self._available_object_ids = object_ids = self._get_available_object_ids()
+
         self.object_id_combo.clear()
-        self.object_id_combo.addItem("All Objects", -1)
-        for obj_id in self._get_available_object_ids():
-            self.object_id_combo.addItem(f"Object {obj_id}", obj_id)
+        self.object_id_combo.addItem("Combined" if COMBINED_OBJECT_ID in object_ids else "All Objects", -1)
+        for obj_id in object_ids:
+            if obj_id != COMBINED_OBJECT_ID:
+                self.object_id_combo.addItem(f"Object {obj_id}", obj_id)
 
     def _update_ui_for_format(self):
         """Update UI controls based on current format"""
@@ -425,7 +441,7 @@ class ExportDialog(QDialog):
             self.filename_preview_label.setText(preview)
         elif self.export_multiple_checkbox.isChecked():
             # Multiple file preview
-            object_ids = self._get_available_object_ids()
+            object_ids = self._available_object_ids
             if object_ids:
                 preview_files = []
                 for i, obj_id in enumerate(object_ids[:3]):
@@ -824,76 +840,46 @@ class ExportDialog(QDialog):
         """Object IDs currently present in the point manager."""
         if self.parent_window and hasattr(self.parent_window, 'point_manager'):
             points = self.parent_window.point_manager.get_all_points()
-            if points:
-                return sorted(set(point['object_id'] for point in points))
+            return sorted(set(point['object_id'] for point in points))
         return []
 
     def _get_available_object_ids(self) -> list:
-        """Get list of available object IDs.
+        """
+        Get list of available object IDs.
 
         For matting output types, reads from the matting directory on disk so
-        the list reflects what was actually matted. When a combined matte
-        exists (saved as object 0), the point object IDs are added as well so
-        they can be exported by splitting the combined matte with their
-        segmentation masks.
+        the list reflects what was actually matted. A combined matte shows up as
+        the pseudo object COMBINED_OBJECT_ID; since individual objects can be split
+        out of it, the point objects are listed as well.
+        For all other output types, reads from point_manager as usual.
         """
-        output_type = self.output_type_combo.currentText()
-        if output_type in ('Matting-Matte', 'Matting-Alpha', 'Matting-BGcolor'):
-            matte_ids = self._get_matting_object_ids()
-            if not matte_ids:
-                return []
+        point_ids = self._get_point_object_ids()
+        if self.output_type_combo.currentText() not in ('Matting-Matte', 'Matting-Alpha', 'Matting-BGcolor'):
+            return point_ids
 
-            if 0 in matte_ids:
-                point_ids = self._get_point_object_ids()
-                all_ids = set(matte_ids) | set(point_ids)
-                # 0.png is the synthetic combined matte when there is no real
-                # object 0. "All Objects" still exports the combined matte.
-                if 0 not in point_ids:
-                    all_ids.discard(0)
-                return sorted(all_ids)
-
-            return matte_ids
-
-        return self._get_point_object_ids()
+        matte_ids = self._get_matting_object_ids()
+        if COMBINED_OBJECT_ID in matte_ids:
+            return sorted(set(matte_ids) | set(point_ids))
+        return matte_ids
 
     def _get_matting_object_ids(self) -> list:
-        """Get all object IDs that have matting output on disk.
-
-        Scans every frame folder in the export range and unions the IDs, so an
-        object is not missed just because the first frame folder contains only
-        a subset of the objects.
         """
-        from sammie import core
-        matting_dir = core.matting_dir
-        if not os.path.exists(matting_dir):
-            return []
+        Get object IDs that have matting output on disk.
 
-        # Determine frame range to search
-        in_point = None
-        out_point = None
+        Every matted frame in the export range is scanned, not just the first one:
+        objects can be matted over different frame ranges, so the first frame may
+        only hold a subset. With in/out markers enabled, only frames between them
+        are considered.
+        """
+        in_point = out_point = None
         if self.use_inout_checkbox.isChecked() and self.parent_window:
             settings_mgr = self.parent_window.settings_mgr
             in_point = settings_mgr.get_session_setting("in_point", None)
             out_point = settings_mgr.get_session_setting("out_point", None)
 
-        object_ids = set()
-        for frame_dirname in sorted(os.listdir(matting_dir)):
-            frame_dir = os.path.join(matting_dir, frame_dirname)
-            if not os.path.isdir(frame_dir):
+        ids = set()
+        for frame_num in matted_frame_numbers():
+            if in_point is not None and out_point is not None and not in_point <= frame_num <= out_point:
                 continue
-
-            # If in/out range is set, skip frames outside it
-            if in_point is not None and out_point is not None:
-                try:
-                    frame_num = int(frame_dirname)
-                    if frame_num < in_point or frame_num > out_point:
-                        continue
-                except ValueError:
-                    continue
-
-            for filename in os.listdir(frame_dir):
-                stem, ext = os.path.splitext(filename)
-                if ext.lower() == '.png' and stem.isdigit():
-                    object_ids.add(int(stem))
-
-        return sorted(object_ids)
+            ids.update(list_matte_ids(frame_num))
+        return sorted(ids)

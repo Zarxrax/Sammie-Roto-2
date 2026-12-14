@@ -536,7 +536,11 @@ MODEL_REGISTRY: "dict[str, DownloadSpec]" = {
 # ---------------------------------------------------------------------------
  
 if __name__ == "__main__":
- 
+
+    # dest_dir values are relative to the app folder (the parent of this script's folder),
+    # so make that the working directory no matter where the script was run from.
+    os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
     keys = sys.argv[1:]
     if keys:
         unknown = [k for k in keys if k not in MODEL_REGISTRY]

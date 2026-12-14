@@ -165,23 +165,33 @@ class MattingManager(core.CallbackMixin):
         self.propagated = False
         print("Matting data cleared")
 
-    def _remove_stale_combined_matte(self, object_ids, start_frame, end_frame):
+    def _prepare_matte_output(self, use_combined, start_frame, end_frame):
         """
-        Combined runs save their matte as object 0. A non-combined run must not
-        leave one behind, or it shows up as a phantom "Object 0" in the export list
-        and gets unioned over the fresh per-object mattes. Only frames in the range
-        being processed are touched. If object 0 is a real object in this run, its
-        file is simply overwritten, so there is nothing to remove.
+        Create the matting directory and remove matte files that the coming run makes stale.
+
+        Combined run: delete every per-object matte (all frames), since the combined
+        matte replaces them.
+        Per-object run: delete combined mattes in the frames being processed, or they
+        would show up as a "Combined" export entry and be unioned over the fresh mattes.
         """
-        if 0 in object_ids:
-            return
-        for frame_number in range(start_frame, end_frame + 1):
-            stale = os.path.join(core.matting_dir, f"{frame_number:05d}", "0.png")
-            if os.path.exists(stale):
-                try:
-                    os.remove(stale)
-                except OSError as e:
-                    print(f"Could not remove stale combined matte {stale}: {e}")
+        os.makedirs(core.matting_dir, exist_ok=True)
+
+        if use_combined:
+            combined_name = core.matte_filename(core.COMBINED_OBJECT_ID)
+            for frame_dirname in os.listdir(core.matting_dir):
+                frame_dir = os.path.join(core.matting_dir, frame_dirname)
+                if os.path.isdir(frame_dir):
+                    for f in os.listdir(frame_dir):
+                        if f != combined_name:
+                            os.remove(os.path.join(frame_dir, f))
+        else:
+            for frame_number in range(start_frame, end_frame + 1):
+                stale = core.combined_matte_path(frame_number)
+                if os.path.exists(stale):
+                    try:
+                        os.remove(stale)
+                    except OSError as e:
+                        print(f"Could not remove stale combined matte {stale}: {e}")
 
     def load_matting_model(self, load_to_cpu=False, parent_window=None):
         raise NotImplementedError("Subclasses must implement load_matting_model()")
@@ -281,8 +291,8 @@ class MatAnyManager(MattingManager):
         if use_combined:
             combine_ids = object_ids
             earliest_keyframe = min(kf[0] for kf in object_keyframes.values())
-            object_ids = [0]
-            object_keyframes = {0: [earliest_keyframe]}
+            object_ids = [core.COMBINED_OBJECT_ID]
+            object_keyframes = {core.COMBINED_OBJECT_ID: [earliest_keyframe]}
         else:
             combine_ids = None
 
@@ -303,21 +313,8 @@ class MatAnyManager(MattingManager):
 
         progress_dialog, pbar = self._make_progress_dialog(parent_window, total_operations)
 
-        # Create matting directory if it doesn't exist
-        os.makedirs(core.matting_dir, exist_ok=True)
-
-        # A non-combined run must not leave a stale combined matte (object 0) behind.
-        if not use_combined:
-            self._remove_stale_combined_matte(object_ids, start_frame, end_frame)
-
-        # If combined mode is selected, delete any existing matting files except object 0.
-        if use_combined and os.path.exists(core.matting_dir):
-            for frame_dirname in os.listdir(core.matting_dir):
-                frame_dir = os.path.join(core.matting_dir, frame_dirname)
-                if os.path.isdir(frame_dir):
-                    for f in os.listdir(frame_dir):
-                        if f != "0.png":
-                            os.remove(os.path.join(frame_dir, f))
+        # Create the matting directory and clear mattes this run makes stale
+        self._prepare_matte_output(use_combined, start_frame, end_frame)
 
         images = self._collect_image_paths(start_frame, end_frame)
 
@@ -328,7 +325,7 @@ class MatAnyManager(MattingManager):
             if progress_dialog.wasCanceled():
                 break
 
-            pbar.set_description(f"Object {object_id}")
+            pbar.set_description(core.object_label(object_id).capitalize())
 
             # Process segments for this object
             success = self._process_object_with_keyframes(
@@ -430,7 +427,7 @@ class MatAnyManager(MattingManager):
             mask, original_size = self._load_mask_for_matting(object_id, current_keyframe, device,
                                                               combine_ids=combine_ids)
             if mask is None:
-                pbar.write(f"Failed to load mask for object {object_id} at keyframe {current_keyframe}")
+                pbar.write(f"Failed to load mask for {core.object_label(object_id)} at keyframe {current_keyframe}")
                 return False
 
             # Determine end frame for this segment
@@ -468,7 +465,7 @@ class MatAnyManager(MattingManager):
             mat = (mat * 255).astype(np.uint8)
             mat = self._restore_image_size(mat, original_size)
 
-            mat_filename = os.path.join(core.matting_dir, f"{frame_number:05d}", f"{object_id}.png")
+            mat_filename = os.path.join(core.matting_dir, f"{frame_number:05d}", core.matte_filename(object_id))
             os.makedirs(os.path.dirname(mat_filename), exist_ok=True)
             cv2.imwrite(mat_filename, mat)
             return True
@@ -544,7 +541,7 @@ class MatAnyManager(MattingManager):
                 mat = self._restore_image_size(mat, original_size)
 
                 # Save matte
-                mat_filename = os.path.join(core.matting_dir, f"{frame_number:05d}", f"{object_id}.png")
+                mat_filename = os.path.join(core.matting_dir, f"{frame_number:05d}", core.matte_filename(object_id))
                 os.makedirs(os.path.dirname(mat_filename), exist_ok=True)
                 cv2.imwrite(mat_filename, mat)
                 core.DeviceManager.clear_cache()
@@ -618,7 +615,7 @@ class MatAnyManager(MattingManager):
                 mat = self._restore_image_size(mat, original_size)
 
                 # Save matte
-                mat_filename = os.path.join(core.matting_dir, f"{frame_number:05d}", f"{object_id}.png")
+                mat_filename = os.path.join(core.matting_dir, f"{frame_number:05d}", core.matte_filename(object_id))
                 os.makedirs(os.path.dirname(mat_filename), exist_ok=True)
                 cv2.imwrite(mat_filename, mat)
                 core.DeviceManager.clear_cache()
@@ -759,25 +756,12 @@ class VideoMaMaManager(MattingManager):
         use_combined = combined and len(object_ids) > 1
         if use_combined:
             combine_ids = object_ids
-            object_ids = [0]
+            object_ids = [core.COMBINED_OBJECT_ID]
         else:
             combine_ids = None
 
-        # Create matting directory if it doesn't exist
-        os.makedirs(core.matting_dir, exist_ok=True)
-
-        # A non-combined run must not leave a stale combined matte (object 0) behind.
-        if not use_combined:
-            self._remove_stale_combined_matte(object_ids, start_frame, end_frame)
-
-        # If combined mode is selected, delete any existing matting files except object 0.
-        if use_combined and os.path.exists(core.matting_dir):
-            for frame_dirname in os.listdir(core.matting_dir):
-                frame_dir = os.path.join(core.matting_dir, frame_dirname)
-                if os.path.isdir(frame_dir):
-                    for f in os.listdir(frame_dir):
-                        if f != "0.png":
-                            os.remove(os.path.join(frame_dir, f))
+        # Create the matting directory and clear mattes this run makes stale
+        self._prepare_matte_output(use_combined, start_frame, end_frame)
 
         # Calculate total operations for progress tracking
         total_operations = len(self._generate_windows(frames_to_process, batch_size, overlap)) * len(object_ids)
@@ -791,7 +775,7 @@ class VideoMaMaManager(MattingManager):
                 if progress_dialog.wasCanceled():
                     break
 
-                pbar.set_description(f"Object {object_id}")
+                pbar.set_description(core.object_label(object_id).capitalize())
                 #pbar.write(f"Processing object {object_id}...")
 
                 batches_completed = self._process_object(
@@ -988,7 +972,7 @@ class VideoMaMaManager(MattingManager):
         # This is done once before any batch processing so every batch uses an identical
         # spatial region, keeping output consistent across chunk boundaries.
         object_ids_for_bbox = combine_ids if combine_ids is not None else [object_id]
-        progress_dialog.setLabelText(f"Object {object_id}: Finding region of interest...")
+        progress_dialog.setLabelText(f"{core.object_label(object_id).capitalize()}: Finding region of interest...")
         QApplication.processEvents()
 
         crop_rect = core.compute_mask_bounding_box(
@@ -999,10 +983,10 @@ class VideoMaMaManager(MattingManager):
 
         if crop_rect is not None:
             cx1, cy1, cx2, cy2 = crop_rect
-            pbar.write(f"Object {object_id}: crop rect ({cx1}, {cy1}) -> ({cx2}, {cy2})  "
+            pbar.write(f"{core.object_label(object_id).capitalize()}: crop rect ({cx1}, {cy1}) -> ({cx2}, {cy2})  "
                   f"[{cx2 - cx1 + 1}x{cy2 - cy1 + 1} of {original_w}x{original_h}]")
         else:
-            pbar.write(f"Object {object_id}: Processing full frame")
+            pbar.write(f"{core.object_label(object_id).capitalize()}: Processing full frame")
  
         windows = self._generate_windows(frames_to_process, batch_size, overlap)
         batches_completed = 0
@@ -1038,7 +1022,7 @@ class VideoMaMaManager(MattingManager):
             )
  
             if not valid:
-                pbar.write(f"Warning: Skipping batch {batch_idx} for object {object_id} "
+                pbar.write(f"Warning: Skipping batch {batch_idx} for {core.object_label(object_id)} "
                     f"(frames {abs_start}-{abs_end - 1}) — missing data")
                 pbar.update(1)
                 batches_completed += 1
@@ -1111,7 +1095,7 @@ class VideoMaMaManager(MattingManager):
                         + new_weight * new_alpha.astype(np.float32)
                     ).clip(0, 255).astype(np.uint8)
                     abs_blend_frame = abs_start + i
-                    mat_filename = os.path.join(core.matting_dir, f"{abs_blend_frame:05d}", f"{object_id}.png")
+                    mat_filename = os.path.join(core.matting_dir, f"{abs_blend_frame:05d}", core.matte_filename(object_id))
                     os.makedirs(os.path.dirname(mat_filename), exist_ok=True)
                     cv2.imwrite(mat_filename, blended)
             # -----------------------------------------
@@ -1136,7 +1120,7 @@ class VideoMaMaManager(MattingManager):
                 if i >= len(committed_output) - overlap:
                     current_boundary_alphas.append(final_alpha.copy())
  
-                mat_filename = os.path.join(core.matting_dir, f"{abs_frame:05d}", f"{object_id}.png")
+                mat_filename = os.path.join(core.matting_dir, f"{abs_frame:05d}", core.matte_filename(object_id))
                 os.makedirs(os.path.dirname(mat_filename), exist_ok=True)
                 cv2.imwrite(mat_filename, final_alpha)
  
