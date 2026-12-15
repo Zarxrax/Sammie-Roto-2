@@ -643,8 +643,6 @@ def _split_combined_matte(
     max_radius_ratio=0.025,
     min_radius=20.0,
     radius_falloff=6.0,
-    connect_radius=6.0,
-    connect_alpha_thresh=2,
 ):
     """
     Carve one object's matte out of a combined matte.
@@ -655,18 +653,33 @@ def _split_combined_matte(
 
     The matte is multiplied by a gate that (1) fades out beyond a bounded reach
     around the target, so hair and motion blur just outside the mask survive,
-    and (2) follows a soft Voronoi seam against the other objects, so their
-    pixels are excluded. Components left over that are not anchored near the
-    target are then pruned.
+    and (2) follows a soft Voronoi seam against the other objects, so every pixel
+    of the matte goes to the nearest object, including detached islands.
+
+    seam_feather and radius_falloff are in pixels of a 1920-wide frame and are
+    scaled to the actual frame size, so results look the same at any resolution.
     """
     if not target.any():
         return np.zeros_like(alpha)
 
+    h, w = alpha.shape[:2]
+    scale = max(h, w) / 1920.0
+    seam_feather *= scale
+    radius_falloff *= scale
+
+    # Distance maps are smooth, so on frames larger than 1920 px they are computed
+    # at reduced size and scaled back up, which is several times faster at 4K.
+    shrink = max(1.0, scale)
+
     def distance_to(mask):
+        if shrink > 1.0:
+            small = cv2.resize(mask, (round(w / shrink), round(h / shrink)), interpolation=cv2.INTER_AREA)
+            dist = cv2.distanceTransform((small == 0).astype(np.uint8), cv2.DIST_L2, 5) * shrink
+            return cv2.resize(dist, (w, h), interpolation=cv2.INTER_LINEAR)
         return cv2.distanceTransform((mask == 0).astype(np.uint8), cv2.DIST_L2, 5)
 
     dist_target = distance_to(target)
-    max_radius = max(min_radius, max_radius_ratio * max(alpha.shape[:2]))
+    max_radius = max(min_radius, max_radius_ratio * max(h, w))
     gate = np.clip((max_radius - dist_target) / radius_falloff, 0.0, 1.0)
 
     others = [m for m in others if m.any()]
@@ -678,17 +691,15 @@ def _split_combined_matte(
         # ...but where masks overlap, the pixel belongs to the target in full.
         gate[target > 0] = 1.0
 
-    gated = (alpha * gate).astype(np.uint8)
+    return (alpha * gate).astype(np.uint8)
 
-    # Prune leaked components that are not anchored near the target.
-    num_labels, labels = cv2.connectedComponents(
-        (gated > connect_alpha_thresh).astype(np.uint8), connectivity=8
-    )
-    kept = np.zeros(num_labels, dtype=bool)
-    kept[0] = True
-    kept[np.unique(labels[dist_target <= connect_radius])] = True
-    gated[~kept[labels]] = 0
-    return gated
+
+def _read_segmentation(frame_number, object_id):
+    """Segmentation mask of one object on one frame, or None if its file is missing/unreadable."""
+    path = os.path.join(core.mask_dir, f"{frame_number:05d}", core.matte_filename(object_id))
+    if not os.path.exists(path):
+        return None
+    return cv2.imread(path, cv2.IMREAD_GRAYSCALE)
 
 
 def _get_matting_display_mask(frame_number, points, object_id_filter):
@@ -708,16 +719,26 @@ def _get_matting_display_mask(frame_number, points, object_id_filter):
         return _get_display_mask(frame_number, points, object_id_filter,
                                  core.matting_dir, core.apply_matany_postprocessing)
 
-    segmentations = core.load_masks_for_frame(frame_number, points, return_combined=False)
+    # The object's own segmentation mask is required. load_masks_for_frame() would
+    # substitute a blank mask for a missing file and the split would silently come out
+    # empty, so read the files directly and give up if the target's mask is missing.
+    # (The export dialog hides objects that fail this check; see
+    # core.frames_missing_split_masks.) Missing masks of *other* objects only mean
+    # there is nothing to exclude for them.
     combined = cv2.imread(core.combined_matte_path(frame_number), cv2.IMREAD_GRAYSCALE)
-    if object_id_filter not in segmentations or combined is None:
+    target = _read_segmentation(frame_number, object_id_filter)
+    if combined is None or target is None:
         return None
 
-    others = [core.apply_mask_postprocessing(m)
-              for object_id, m in segmentations.items() if object_id != object_id_filter]
+    other_ids = {p['object_id'] for p in points if 'object_id' in p} - {object_id_filter}
+    others = []
+    for other_id in other_ids:
+        other = _read_segmentation(frame_number, other_id)
+        if other is not None:
+            others.append(core.apply_mask_postprocessing(other))
     return _split_combined_matte(
         core.apply_matany_postprocessing(combined),
-        core.apply_mask_postprocessing(segmentations[object_id_filter]),
+        core.apply_mask_postprocessing(target),
         others,
     )
 
