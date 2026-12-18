@@ -2356,7 +2356,7 @@ class MainWindow(QMainWindow):
         """Run matting process"""
         self.settings_mgr.save_session_settings()
         count = len(self.point_manager.points)
-        matting_model = self.settings_mgr.get_session_setting("matany_model", "MatAnyone-E")
+        matting_model = self.settings_mgr.get_session_setting("matany_model", "MatAnyone2")
         combined=self.settings_mgr.get_session_setting("matany_combined", False)
 
         # Don't allow VideoMama on CPU
