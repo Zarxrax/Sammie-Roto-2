@@ -11,7 +11,8 @@ from PySide6.QtWidgets import (
     QFileDialog, QProgressDialog, QMessageBox
 )
 from PySide6.QtCore import Qt
-from sammie.core import VideoInfo, COMBINED_OBJECT_ID, matte_stem, matted_frame_numbers, list_matte_ids
+from sammie.core import (VideoInfo, COMBINED_OBJECT_ID, matte_stem, matted_frame_numbers,
+                         list_matte_ids, frames_missing_split_masks)
 from sammie.gui_widgets import show_message_dialog
 from sammie.export_formats import FormatRegistry, ExportSettings
 from sammie.export_workers import VideoExportWorker, SequenceExportWorker, get_sequence_offset, sequence_frame_filename
@@ -101,6 +102,9 @@ class ExportPathManager:
         return sanitized[:20] if len(sanitized) > 20 else sanitized or "unnamed"
 
 
+MATTING_OUTPUT_TYPES = ('Matting-Matte', 'Matting-Alpha', 'Matting-BGcolor')
+
+
 class ExportDialog(QDialog):
     """Main export dialog"""
     
@@ -111,6 +115,7 @@ class ExportDialog(QDialog):
         self.progress_dialog = None
         self.path_manager = ExportPathManager(parent.settings_mgr) if parent else None
         self.current_format = None
+        self._available_object_ids = []
         
         self.setWindowTitle("Export Video")
         self.setModal(True)
@@ -200,8 +205,18 @@ class ExportDialog(QDialog):
         # Object selection
         self.object_id_combo = QComboBox()
         self.object_id_combo.addItem("All Objects", -1)
+        self.object_id_combo.setToolTip(
+            "For Matting output types, selecting one object while only a combined "
+            "matte exists extracts that object using its segmentation mask."
+        )
         self.object_id_combo.currentIndexChanged.connect(self._update_filename_preview)
         settings_layout.addRow("Export Object:", self.object_id_combo)
+
+        # Note about objects split out of a combined matte (hidden when not relevant)
+        self.split_note_label = QLabel()
+        self.split_note_label.setWordWrap(True)
+        self.split_note_label.setVisible(False)
+        settings_layout.addRow("", self.split_note_label)
         
         # Export multiple objects checkbox
         self.export_multiple_checkbox = QCheckBox("Export separate file for each object")
@@ -229,6 +244,7 @@ class ExportDialog(QDialog):
         # In/Out points
         self.use_inout_checkbox = QCheckBox("Export only between in/out markers")
         self.use_inout_checkbox.setChecked(True)
+        self.use_inout_checkbox.toggled.connect(self._repopulate_object_combo)
         settings_layout.addRow("", self.use_inout_checkbox)
         
         layout.addWidget(settings_group)
@@ -337,18 +353,32 @@ class ExportDialog(QDialog):
         """
         Repopulate the object selection combo based on the current output type.
 
-        The first entry (-1) exports the union of everything. When the only matte on disk
-        is a combined matte, that union *is* the combined matte, so the entry is labelled
-        "Combined" and there are no separate per-object entries.
+        The first entry (-1) exports the union of everything. When a combined matte
+        exists, that union *is* the combined matte, so the entry is labelled
+        "Combined"; the individual objects are listed after it and are split out of
+        the combined matte on export.
         """
+        # Cached for the filename preview, which runs on every keystroke; scanning
+        # the matting folders is too slow for that.
         object_ids = self._get_available_object_ids()
-        combined_only = object_ids == [COMBINED_OBJECT_ID]
+        self._available_object_ids = object_ids
 
         self.object_id_combo.clear()
-        self.object_id_combo.addItem("Combined" if combined_only else "All Objects", -1)
+        self.object_id_combo.addItem("Combined" if COMBINED_OBJECT_ID in object_ids else "All Objects", -1)
         for obj_id in object_ids:
             if obj_id != COMBINED_OBJECT_ID:
                 self.object_id_combo.addItem(f"Object {obj_id}", obj_id)
+
+        self._update_split_note(object_ids)
+
+    def _update_split_note(self, object_ids):
+        """Show a note under the object combo when objects are split out of a combined matte."""
+        show = COMBINED_OBJECT_ID in object_ids and any(i != COMBINED_OBJECT_ID for i in object_ids)
+        self.split_note_label.setText(
+            "Objects without their own matte are split out of the combined matte "
+            "using their segmentation masks, so the result is approximate."
+        )
+        self.split_note_label.setVisible(show)
 
     def _update_ui_for_format(self):
         """Update UI controls based on current format"""
@@ -433,7 +463,7 @@ class ExportDialog(QDialog):
             self.filename_preview_label.setText(preview)
         elif self.export_multiple_checkbox.isChecked():
             # Multiple file preview
-            object_ids = self._get_available_object_ids()
+            object_ids = self._available_object_ids
             if object_ids:
                 preview_files = []
                 for i, obj_id in enumerate(object_ids[:3]):
@@ -828,43 +858,65 @@ class ExportDialog(QDialog):
     
     # === Helper Methods ===
     
-    def _get_available_object_ids(self) -> list:
-            """Get list of available object IDs.
-            For matting output types, reads from the matting directory on disk so
-            the list reflects what was actually matted. A combined matte shows up
-            as the pseudo object COMBINED_OBJECT_ID.
-            For all other output types, reads from point_manager as usual.
-            """
-            output_type = self.output_type_combo.currentText()
-            if output_type in ('Matting-Matte', 'Matting-Alpha', 'Matting-BGcolor'):
-                return self._get_matting_object_ids()
-            if self.parent_window and hasattr(self.parent_window, 'point_manager'):
-                points = self.parent_window.point_manager.get_all_points()
-                if points:
-                    return sorted(set(point['object_id'] for point in points))
-            return []
-    
-    def _get_matting_object_ids(self) -> list:
-        """Get object IDs that have matting output on disk.
-        If the user is exporting between in/out markers, only frame folders
-        within that range are considered, so the result reflects what was
-        actually matted in the relevant section of the video.
-        """
-        # Determine frame range to search
-        in_point = None
-        out_point = None
+    def _get_point_object_ids(self) -> list:
+        """Object IDs currently present in the point manager."""
+        if self.parent_window and hasattr(self.parent_window, 'point_manager'):
+            points = self.parent_window.point_manager.get_all_points()
+            return sorted(set(point['object_id'] for point in points))
+        return []
+
+    def _get_export_range(self) -> tuple:
+        """(start_frame, end_frame) that an export would cover, mirroring the export workers."""
+        total_frames = VideoInfo.total_frames
         if self.use_inout_checkbox.isChecked() and self.parent_window:
             settings_mgr = self.parent_window.settings_mgr
             in_point = settings_mgr.get_session_setting("in_point", None)
             out_point = settings_mgr.get_session_setting("out_point", None)
- 
-        for frame_num in matted_frame_numbers():
-            # If in/out range is set, skip frames outside it
             if in_point is not None and out_point is not None:
-                if frame_num < in_point or frame_num > out_point:
-                    continue
+                return max(0, in_point), min(total_frames - 1, out_point)
+        return 0, total_frames - 1
 
-            ids = list_matte_ids(frame_num)
-            if ids:
-                return ids
-        return []
+    def _get_available_object_ids(self) -> list:
+        """
+        Object IDs that can be exported for the current output type.
+
+        For matting output types, reads from the matting directory on disk so the list
+        reflects what was actually matted. A combined matte shows up as the pseudo object
+        COMBINED_OBJECT_ID; since individual objects can be split out of it, the point
+        objects are listed as well, except those that can't be split because their
+        segmentation mask is missing on some frame of the export range.
+        For all other output types, reads from point_manager as usual.
+        """
+        point_ids = self._get_point_object_ids()
+        if self.output_type_combo.currentText() not in MATTING_OUTPUT_TYPES:
+            return point_ids
+
+        matte_ids = self._get_matting_object_ids()
+        if COMBINED_OBJECT_ID not in matte_ids:
+            return matte_ids
+
+        start_frame, end_frame = self._get_export_range()
+        unavailable = frames_missing_split_masks(point_ids, start_frame, end_frame)
+        return sorted((set(matte_ids) | set(point_ids)) - set(unavailable))
+
+    def _get_matting_object_ids(self) -> list:
+        """
+        Get object IDs that have matting output on disk.
+
+        Every matted frame in the export range is scanned, not just the first one:
+        objects can be matted over different frame ranges, so the first frame may
+        only hold a subset. With in/out markers enabled, only frames between them
+        are considered.
+        """
+        in_point = out_point = None
+        if self.use_inout_checkbox.isChecked() and self.parent_window:
+            settings_mgr = self.parent_window.settings_mgr
+            in_point = settings_mgr.get_session_setting("in_point", None)
+            out_point = settings_mgr.get_session_setting("out_point", None)
+
+        ids = set()
+        for frame_num in matted_frame_numbers():
+            if in_point is not None and out_point is not None and not in_point <= frame_num <= out_point:
+                continue
+            ids.update(list_matte_ids(frame_num))
+        return sorted(ids)

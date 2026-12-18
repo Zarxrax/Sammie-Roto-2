@@ -635,6 +635,114 @@ def _get_display_mask(frame_number, points, object_id_filter, folder, postproces
     return postprocess_fn(mask)
 
 
+def _split_combined_matte(
+    alpha,
+    target,
+    others,
+    seam_feather=2.0,
+    max_radius_ratio=0.025,
+    min_radius=20.0,
+    radius_falloff=6.0,
+):
+    """
+    Carve one object's matte out of a combined matte.
+
+    alpha:  combined matte (uint8, already postprocessed)
+    target: segmentation mask of the object to extract
+    others: segmentation masks of every other object
+
+    The matte is multiplied by a gate that (1) fades out beyond a bounded reach
+    around the target, so hair and motion blur just outside the mask survive,
+    and (2) follows a soft Voronoi seam against the other objects, so every pixel
+    of the matte goes to the nearest object, including detached islands.
+
+    seam_feather and radius_falloff are in pixels of a 1920-wide frame and are
+    scaled to the actual frame size, so results look the same at any resolution.
+    """
+    if not target.any():
+        return np.zeros_like(alpha)
+
+    h, w = alpha.shape[:2]
+    scale = max(h, w) / 1920.0
+    seam_feather *= scale
+    radius_falloff *= scale
+
+    # Distance maps are smooth, so on frames larger than 1920 px they are computed
+    # at reduced size and scaled back up, which is several times faster at 4K.
+    shrink = max(1.0, scale)
+
+    def distance_to(mask):
+        if shrink > 1.0:
+            small = cv2.resize(mask, (round(w / shrink), round(h / shrink)), interpolation=cv2.INTER_AREA)
+            dist = cv2.distanceTransform((small == 0).astype(np.uint8), cv2.DIST_L2, 5) * shrink
+            return cv2.resize(dist, (w, h), interpolation=cv2.INTER_LINEAR)
+        return cv2.distanceTransform((mask == 0).astype(np.uint8), cv2.DIST_L2, 5)
+
+    dist_target = distance_to(target)
+    max_radius = max(min_radius, max_radius_ratio * max(h, w))
+    gate = np.clip((max_radius - dist_target) / radius_falloff, 0.0, 1.0)
+
+    others = [m for m in others if m.any()]
+    if others:
+        other_union = np.maximum.reduce(others)
+        gate *= np.clip((distance_to(other_union) - dist_target) / seam_feather + 0.5, 0.0, 1.0)
+        # Feathering must not bleed into the interior of a neighbour...
+        gate[(other_union > 0) & (target == 0)] = 0.0
+        # ...but where masks overlap, the pixel belongs to the target in full.
+        gate[target > 0] = 1.0
+
+    return (alpha * gate).astype(np.uint8)
+
+
+def _read_segmentation(frame_number, object_id):
+    """Segmentation mask of one object on one frame, or None if its file is missing/unreadable."""
+    path = os.path.join(core.mask_dir, f"{frame_number:05d}", core.matte_filename(object_id))
+    if not os.path.exists(path):
+        return None
+    return cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+
+
+def _get_matting_display_mask(frame_number, points, object_id_filter):
+    """
+    Like _get_display_mask for the matting folder, with one addition: if a real
+    object is requested but only a combined matte exists for the frame
+    ("Combine All Objects"), the object's matte is split out of the combined one
+    using the segmentation masks. The matting model is not re-run.
+    """
+    frame_dir = os.path.join(core.matting_dir, f"{frame_number:05d}")
+    needs_split = (
+        object_id_filter is not None and object_id_filter >= 0
+        and not os.path.exists(os.path.join(frame_dir, core.matte_filename(object_id_filter)))
+        and core.has_combined_matte(frame_number)
+    )
+    if not needs_split:
+        return _get_display_mask(frame_number, points, object_id_filter,
+                                 core.matting_dir, core.apply_matany_postprocessing)
+
+    # The object's own segmentation mask is required. load_masks_for_frame() would
+    # substitute a blank mask for a missing file and the split would silently come out
+    # empty, so read the files directly and give up if the target's mask is missing.
+    # (The export dialog hides objects that fail this check; see
+    # core.frames_missing_split_masks.) Missing masks of *other* objects only mean
+    # there is nothing to exclude for them.
+    combined = cv2.imread(core.combined_matte_path(frame_number), cv2.IMREAD_GRAYSCALE)
+    target = _read_segmentation(frame_number, object_id_filter)
+    if combined is None or target is None:
+        return None
+
+    other_ids = {p['object_id'] for p in points if 'object_id' in p} - {object_id_filter}
+    others = []
+    for other_id in other_ids:
+        other = _read_segmentation(frame_number, other_id)
+        if other is not None:
+            others.append(core.apply_mask_postprocessing(other))
+    return _split_combined_matte(
+        core.apply_matany_postprocessing(combined),
+        core.apply_mask_postprocessing(target),
+        others,
+    )
+
+
 def _maybe_antialias_mask(mask_3channel, view_options):
     """
     Apply the smoothing model to a 3-channel mask if antialiasing is enabled
@@ -761,7 +869,7 @@ def _handle_segmentation_alpha_view(frame_number, view_options, points, return_n
 
 def _handle_matting_matte_view(frame_number, view_options, points, return_numpy=False, object_id_filter=None):
     """Handle Matting-Matte view"""
-    mask = _get_display_mask(frame_number, points, object_id_filter, core.matting_dir, core.apply_matany_postprocessing)
+    mask = _get_matting_display_mask(frame_number, points, object_id_filter)
     if mask is None:
         return None
 
@@ -779,7 +887,7 @@ def _handle_matting_bgcolor_view(frame_number, view_options, points, return_nump
     if image is None:
         return None
 
-    mask = _get_display_mask(frame_number, points, object_id_filter, core.matting_dir, core.apply_matany_postprocessing)
+    mask = _get_matting_display_mask(frame_number, points, object_id_filter)
     if mask is None:
         return _convert_to_qpixmap(image) if not return_numpy else image
 
@@ -798,7 +906,7 @@ def _handle_matting_alpha_view(frame_number, view_options, points, return_numpy=
     if image is None:
         return None
 
-    mask = _get_display_mask(frame_number, points, object_id_filter, core.matting_dir, core.apply_matany_postprocessing)
+    mask = _get_matting_display_mask(frame_number, points, object_id_filter)
     if mask is None:
         return _convert_to_qpixmap(image) if not return_numpy else image
 

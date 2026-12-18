@@ -359,6 +359,32 @@ def has_combined_matte(frame_number):
     return os.path.exists(combined_matte_path(frame_number))
 
 
+def frames_missing_split_masks(object_ids, start_frame, end_frame):
+    """
+    Check which objects can be split out of the combined matte over a frame range.
+
+    Splitting object N out of a combined matte needs N's segmentation mask. For every
+    frame in the range that has a combined matte, each object must either have its own
+    matte file (no split needed) or have a segmentation mask file. Only file existence
+    is checked: a blank mask is a legitimate "object not visible on this frame".
+
+    Returns {object_id: [frame numbers missing a segmentation mask]}, containing only
+    the objects that cannot be split. An empty dict means every object can be split
+    (or no frame in the range has a combined matte).
+    """
+    missing = {}
+    for frame_number in range(start_frame, end_frame + 1):
+        if not has_combined_matte(frame_number):
+            continue
+        frame_name = f"{frame_number:05d}"
+        for object_id in object_ids:
+            if os.path.exists(os.path.join(matting_dir, frame_name, matte_filename(object_id))):
+                continue  # real per-object matte on this frame
+            if not os.path.exists(os.path.join(mask_dir, frame_name, matte_filename(object_id))):
+                missing.setdefault(object_id, []).append(frame_number)
+    return missing
+
+
 def matted_frame_numbers():
     """Sorted frame numbers that have a matting folder on disk."""
     if not os.path.isdir(matting_dir):
