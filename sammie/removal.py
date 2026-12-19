@@ -263,14 +263,13 @@ class RemovalManager(core.CallbackMixin):
             frame = cv2.imread(frame_path)
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-            # Combine masks for all objects on this frame (falls back to an
+            # Combine postprocessed masks for all objects on this frame (falls back to an
             # all-black mask, matching the frame's shape, if none are found)
-            combined_mask, _ = core.load_combined_mask(frame_number, object_ids)
+            combined_mask = core.load_postprocessed_masks_for_frame(
+                frame_number, object_ids, return_combined=True
+            )
             if combined_mask is None:
                 combined_mask = np.zeros(frame.shape[:2], np.uint8)
-
-            # Apply segmentation postprocessing (holes, dots, border_fix, grow)
-            combined_mask = core.apply_mask_postprocessing(combined_mask)
 
             # Only apply the inpaint_grow portion (grow was already applied in core.apply_mask_postprocessing)
             if inpaint_grow != 0:
@@ -314,14 +313,15 @@ class RemovalManager(core.CallbackMixin):
         # Resize processed frame to original size
         frame_restored = cv2.resize(processed_frame, original_size, interpolation=cv2.INTER_LINEAR)
 
-        # Load original masks
-        original_mask = core.load_masks_for_frame(frame_number, points, return_combined=True)
+        # Load postprocessed original masks
+        object_ids = list(dict.fromkeys(p['object_id'] for p in points if 'object_id' in p))
+        original_mask = (
+            core.load_postprocessed_masks_for_frame(frame_number, object_ids, return_combined=True)
+            if object_ids else None
+        )
 
         if original_mask is None:
             return original_frame
-
-        # Apply segmentation postprocessing (holes, dots, border_fix, grow)
-        original_mask = core.apply_mask_postprocessing(original_mask)
 
         # Apply additional inpaint_grow
         inpaint_grow = settings_mgr.get_session_setting("inpaint_grow", 0)
@@ -444,13 +444,13 @@ class RemovalManager(core.CallbackMixin):
             frame = cv2.imread(frame_path)
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-            # Combine masks for all objects on this frame (falls back to an
+            # Combine postprocessed masks for all objects on this frame (falls back to an
             # all-black mask, matching the frame's shape, if none are found)
-            combined_mask, _ = core.load_combined_mask(frame_number, object_ids)
+            combined_mask = core.load_postprocessed_masks_for_frame(
+                frame_number, object_ids, return_combined=True
+            )
             if combined_mask is None:
                 combined_mask = np.zeros(frame.shape[:2], np.uint8)
-
-            combined_mask = core.apply_mask_postprocessing(combined_mask)
 
             if inpaint_grow != 0:
                 combined_mask = core.grow_shrink(combined_mask, inpaint_grow)

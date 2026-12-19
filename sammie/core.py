@@ -267,13 +267,13 @@ class PointManager(CallbackMixin):
 
         if removed_count > 0:
             # Remove mask files for this object across all frames
-            for point in points_to_remove:
-                mask_filename = os.path.join(mask_dir, f'{point["frame"]:05d}', f'{object_id}.png')
-                matting_filename = os.path.join(matting_dir, f'{point["frame"]:05d}', f'{object_id}.png')
-                if os.path.exists(mask_filename):
-                    os.remove(mask_filename)
-                if os.path.exists(matting_filename):
-                    os.remove(matting_filename)
+            for folder in (mask_dir, matting_dir):
+                if not os.path.isdir(folder):
+                    continue
+                for frame_name in os.listdir(folder):
+                    path = os.path.join(folder, frame_name, f'{object_id}.png')
+                    if os.path.exists(path):
+                        os.remove(path)
             settings_mgr = get_settings_manager()
             settings_mgr.save_points(self.points)
             self._notify('clear_object', object_id=object_id, count=removed_count, points=points_to_remove)
@@ -531,44 +531,11 @@ def resize_to_limit(image, max_size, multiple=8, mask=False, interpolation=None,
     return image
 
 
-def load_combined_mask(frame_number, object_ids, folder=None):
-    """
-    Load and union the mask files for the given object IDs on one frame. 
-    This assumes masks are binary, so it used by the segmentation pipeline.
-
-    Args:
-        frame_number: frame index
-        object_ids: iterable of object IDs to combine
-        folder: mask folder to read from (defaults to mask_dir)
-
-    Returns:
-        (combined_mask, loaded_count) — combined_mask is a single-channel
-        uint8 numpy array, or None if no mask file could be read for any of
-        the requested object IDs. loaded_count is how many masks contributed.
-    """
-    if folder is None:
-        folder = mask_dir
-
-    combined_mask = None
-    loaded_count = 0
-    for object_id in object_ids:
-        mask_path = os.path.join(folder, f"{frame_number:05d}", f"{object_id}.png")
-        if not os.path.exists(mask_path):
-            continue
-        m = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
-        if m is None:
-            continue
-        loaded_count += 1
-        combined_mask = m if combined_mask is None else np.maximum(combined_mask, m)
-
-    return combined_mask, loaded_count
-
-
 # .........................................................................................
 # Mask postprocessing utilities
 # .........................................................................................
 
-def apply_mask_postprocessing(mask):
+def apply_mask_postprocessing(mask, include_grow=True):
     """Apply postprocessing to a mask using current session settings"""
     settings_mgr = get_settings_manager()
 
@@ -583,7 +550,7 @@ def apply_mask_postprocessing(mask):
         mask = remove_small_dots(mask, dots)
     if border_fix > 0:
         mask = apply_border_fix(mask, border_fix)
-    if grow != 0:
+    if include_grow and grow != 0:
         mask = grow_shrink(mask, grow)
 
     return mask
@@ -653,6 +620,110 @@ def apply_border_fix(mask, border_size):
         cv2.BORDER_REPLICATE,
         value=None
     )
+
+
+def close_inter_object_gaps(masks_dict, gap_size):
+    """
+    Close small background gaps between different segmented objects and assign
+    each filled pixel to the nearest object via Voronoi distance partitioning.
+
+    Only pixels that lie inside the morphological closing of the union AND
+    have (dist_nearest + dist_second_nearest) <= gap_size + 1.5 are filled,
+    which prevents filling concavities within a single object.
+    """
+    if gap_size <= 0 or len(masks_dict) < 2:
+        return masks_dict
+
+    non_empty = [(oid, m) for oid, m in masks_dict.items() if m is not None and np.any(m)]
+    if len(non_empty) < 2:
+        return masks_dict
+
+    union = np.zeros_like(non_empty[0][1], dtype=np.uint8)
+    for _, m in non_empty:
+        union = np.maximum(union, m)
+
+    r = (gap_size + 1) // 2
+    k = 2 * r + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    closed_union = cv2.morphologyEx(union, cv2.MORPH_CLOSE, kernel)
+    candidates = (closed_union > 0) & (union == 0)
+    if not np.any(candidates):
+        return masks_dict
+
+    ys, xs = np.where(candidates)
+    h, w = union.shape[:2]
+    pad = gap_size + 2
+    y0 = max(0, int(ys.min()) - pad)
+    y1 = min(h, int(ys.max()) + pad + 1)
+    x0 = max(0, int(xs.min()) - pad)
+    x1 = min(w, int(xs.max()) + pad + 1)
+
+    roi_shape = (y1 - y0, x1 - x0)
+    min1_dist = np.full(roi_shape, np.inf, dtype=np.float32)
+    min2_dist = np.full(roi_shape, np.inf, dtype=np.float32)
+    min1_idx = np.full(roi_shape, -1, dtype=np.int32)
+
+    for idx, (_, mask) in enumerate(non_empty):
+        dist = cv2.distanceTransform((mask[y0:y1, x0:x1] == 0).astype(np.uint8), cv2.DIST_L2, 5)
+        better1 = dist < min1_dist
+        better2 = (~better1) & (dist < min2_dist)
+        min2_dist = np.where(better1, min1_dist, np.where(better2, dist, min2_dist))
+        min1_dist = np.where(better1, dist, min1_dist)
+        min1_idx = np.where(better1, idx, min1_idx)
+
+    fill_mask = candidates[y0:y1, x0:x1] & ((min1_dist + min2_dist) <= (gap_size + 1.5))
+    if not np.any(fill_mask):
+        return masks_dict
+
+    result = dict(masks_dict)
+    for idx, (oid, mask) in enumerate(non_empty):
+        assign = fill_mask & (min1_idx == idx)
+        if np.any(assign):
+            updated = mask.copy()
+            roi_view = updated[y0:y1, x0:x1]
+            roi_view[assign] = 255
+            result[oid] = updated
+
+    return result
+
+
+def apply_multi_mask_postprocessing(masks_dict):
+    """
+    Apply segmentation postprocessing to a dict of {object_id: mask}. Each object is
+    processed on its own; inter-object gap closing runs between cleanup and grow/shrink.
+    """
+    settings_mgr = get_settings_manager()
+    close_gaps = settings_mgr.get_session_setting("close_gaps", 0)
+
+    if close_gaps <= 0 or len(masks_dict) < 2:
+        return {oid: apply_mask_postprocessing(m) for oid, m in masks_dict.items()}
+
+    cleaned = {oid: apply_mask_postprocessing(m, include_grow=False) for oid, m in masks_dict.items()}
+    closed = close_inter_object_gaps(cleaned, close_gaps)
+    grow = settings_mgr.get_session_setting("grow", 0)
+    return {oid: grow_shrink(m, grow) if grow != 0 else m for oid, m in closed.items()}
+
+
+def load_postprocessed_masks_for_frame(frame_number, object_ids, return_combined=True, object_id_filter=None):
+    """
+    Load segmentation masks for a frame and postprocess each object individually.
+    object_ids must list every object that should take part (gap closing needs the
+    neighbouring objects); object_id_filter then selects which one to return.
+    Returns the union of the processed masks (None if there are none), or the dict
+    {object_id: mask} if return_combined is False.
+    """
+    close_gaps = get_settings_manager().get_session_setting("close_gaps", 0)
+    load_ids = set(object_ids)
+    if close_gaps <= 0 and object_id_filter is not None:
+        load_ids &= {object_id_filter}  # neighbours only matter when closing gaps
+
+    masks = load_masks_for_frame(frame_number, [{'object_id': oid} for oid in load_ids], return_combined=False)
+    masks = apply_multi_mask_postprocessing(masks)
+
+    keep = [oid for oid in dict.fromkeys(object_ids) if object_id_filter in (None, oid) and oid in masks]
+    if not return_combined:
+        return {oid: masks[oid] for oid in keep}
+    return np.maximum.reduce([masks[oid] for oid in keep]) if keep else None
 
 
 def change_gamma(mask, gamma_value):

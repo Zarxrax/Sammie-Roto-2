@@ -284,6 +284,8 @@ class SegmentationTab(QWidget):
             "Remove small isolated regions outside main objects."),
             ("Border Fix:", 0, 10, 0, settings_mgr.get_session_setting("border_fix", 0), "border_fix",
             "Fix artifacts at the edge of the frame by extending masks towards the edge."),
+            ("Close Gaps:", 0, 20, 0, settings_mgr.get_session_setting("close_gaps", 0), "close_gaps",
+            "Close small gaps between adjacent segmented objects."),
             ("Shrink/Grow:", -20, 20, 0, settings_mgr.get_session_setting("grow", 0), "grow",
             "Shrink (erode) or grow (dilate) the segmented regions.")
         ]
@@ -420,6 +422,7 @@ class SegmentationTab(QWidget):
             ("holes", self.holes_slider, self.holes_value),
             ("dots", self.dots_slider, self.dots_value),
             ("border_fix", self.border_fix_slider, self.border_fix_value),
+            ("close_gaps", self.close_gaps_slider, self.close_gaps_value),
             ("grow", self.grow_slider, self.grow_value)
         ]
         
@@ -1289,6 +1292,7 @@ class MainWindow(QMainWindow):
             seg_tab.holes_slider.valueChanged.connect(lambda _: self._update_current_frame_display())
             seg_tab.dots_slider.valueChanged.connect(lambda _: self._update_current_frame_display())
             seg_tab.border_fix_slider.valueChanged.connect(lambda _: self._update_current_frame_display())
+            seg_tab.close_gaps_slider.valueChanged.connect(lambda _: self._update_current_frame_display())
             seg_tab.grow_slider.valueChanged.connect(lambda _: self._update_current_frame_display())
             
             # Store reference to segmentation tab for status updates
@@ -2855,7 +2859,7 @@ class MainWindow(QMainWindow):
             )
             if reply != QMessageBox.Yes:
                 return
-            
+          
         self.load_file(file_path)
         
     def load_file(self, file_path):
