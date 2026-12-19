@@ -11,7 +11,7 @@ import Imath
 from fractions import Fraction
 from PySide6.QtCore import QThread, Signal
 from sammie import sammie
-from sammie.core import VideoInfo, has_combined_matte
+from sammie.core import VideoInfo, has_combined_matte, COMBINED_OBJECT_ID, frames_missing_split_masks
 from sammie.export_formats import ExportSettings, FormatRegistry
 import re
 
@@ -137,7 +137,8 @@ class VideoExportWorker(BaseExportWorker):
                 self._cleanup_files(exported_files)
                 raise InterruptedError("Export was cancelled by user")
             
-            self.status_updated.emit(f"Exporting object {object_id} ({i+1}/{len(self.output_paths)})...")
+            object_label = "combined matte" if object_id == COMBINED_OBJECT_ID else f"object {object_id}"
+            self.status_updated.emit(f"Exporting {object_label} ({i+1}/{len(self.output_paths)})...")
             
             try:
                 self._export_single(output_path, object_id, current_step, total_progress_steps)
@@ -329,15 +330,21 @@ class SequenceExportWorker(BaseExportWorker):
         
         # Get all unique object IDs
         all_object_ids = sorted(set(point['object_id'] for point in self.points))
+        has_objects = bool(all_object_ids)
 
-        # Combined matting saves its matte as object 0, which may not be a point object.
+        # Objects that would have to be split out of a combined matte but have no
+        # segmentation mask on some frame are left out instead of exported as empty layers.
+        skipped_ids = []
+        if self.settings.output_type.startswith('Matting'):
+            unavailable = frames_missing_split_masks(all_object_ids, self.start_frame, self.end_frame)
+            skipped_ids = sorted(unavailable)
+            all_object_ids = [i for i in all_object_ids if i not in unavailable]
+
+        # A combined matte (combined.png) is not tied to any point object.
         # Add it as its own layer so Matting-Matte EXR exports aren't empty.
-        combined_is_extra_layer = False
-        if (self.settings.output_type.startswith('Matting') and all_object_ids
-                and 0 not in all_object_ids
+        if (self.settings.output_type.startswith('Matting') and has_objects
                 and any(has_combined_matte(f) for f in range(self.start_frame, self.end_frame + 1))):
-            all_object_ids = [0] + all_object_ids
-            combined_is_extra_layer = True
+            all_object_ids = [COMBINED_OBJECT_ID] + all_object_ids
 
         if not all_object_ids:
             self.finished.emit(False, "No objects found to export")
@@ -384,7 +391,7 @@ class SequenceExportWorker(BaseExportWorker):
                         
                         # Generate layer name
                         object_name = object_names.get(str(obj_id), "")
-                        if obj_id == 0 and combined_is_extra_layer:
+                        if obj_id == COMBINED_OBJECT_ID:
                             layer_name = 'Combined.Y'
                         elif object_name:
                             sanitized_name = self._sanitize_name(object_name)
@@ -442,7 +449,12 @@ class SequenceExportWorker(BaseExportWorker):
         
         self.status_updated.emit("EXR sequence export completed")
         frame_range_msg = f" (frames {self.start_frame}-{self.end_frame})" if self.settings.use_inout else ""
-        self.finished.emit(True, f"Successfully exported {len(exported_files)} EXR frames{frame_range_msg} to {output_dir}")
+        message = f"Successfully exported {len(exported_files)} EXR frames{frame_range_msg} to {output_dir}"
+        if skipped_ids:
+            skipped_text = ", ".join(f"object {i}" for i in skipped_ids)
+            message += (f"\n\nSkipped {skipped_text}: they can't be extracted from the combined matte "
+                        "because segmentation masks are missing on some frames.")
+        self.finished.emit(True, message)
     
     def _export_png_sequence(self):
         """Export PNG frame sequence"""

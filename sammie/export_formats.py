@@ -16,7 +16,7 @@ class ExportSettings:
     output_dir: str
     filename_template: str
     output_type: str
-    object_id: int  # -1 for all objects
+    object_id: int  # -1 for all objects, -2 (core.COMBINED_OBJECT_ID) for the combined matte
     antialias: bool
     quality: int  # CRF/CQ value for lossy codecs
     use_inout: bool
