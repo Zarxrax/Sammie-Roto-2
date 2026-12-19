@@ -3313,6 +3313,10 @@ Examples:
         if not os.path.exists(file_to_load):
             print(f"Error: File not found: {file_to_load}")
             return
+        file_to_load = os.path.abspath(file_to_load)
+
+    # Make relative paths (temp/, checkpoints/, settings, logs) resolve against the app folder
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
     app = QApplication(sys.argv)
     app.setWindowIcon(get_icon())
