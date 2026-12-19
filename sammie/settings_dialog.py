@@ -111,14 +111,14 @@ class SettingsDialog(QDialog):
         self.default_border_spin = QSpinBox()
         self.default_border_spin.setRange(0, 10)
         proc_layout.addRow("Default Border Fix:", self.default_border_spin)
-
-        self.default_close_gaps_spin = QSpinBox()
-        self.default_close_gaps_spin.setRange(0, 20)
-        proc_layout.addRow("Default Close Gaps:", self.default_close_gaps_spin)
         
         self.default_grow_spin = QSpinBox()
         self.default_grow_spin.setRange(-20, 20)
         proc_layout.addRow("Default Shrink/Grow:", self.default_grow_spin)
+        
+        self.default_close_gaps_spin = QSpinBox()
+        self.default_close_gaps_spin.setRange(0, 20)
+        proc_layout.addRow("Default Close Gaps:", self.default_close_gaps_spin)
         
         layout.addWidget(proc_group)
         

@@ -284,10 +284,10 @@ class SegmentationTab(QWidget):
             "Remove small isolated regions outside main objects."),
             ("Border Fix:", 0, 10, 0, settings_mgr.get_session_setting("border_fix", 0), "border_fix",
             "Fix artifacts at the edge of the frame by extending masks towards the edge."),
-            ("Close Gaps:", 0, 20, 0, settings_mgr.get_session_setting("close_gaps", 0), "close_gaps",
-            "Close small gaps between adjacent segmented objects."),
             ("Shrink/Grow:", -20, 20, 0, settings_mgr.get_session_setting("grow", 0), "grow",
-            "Shrink (erode) or grow (dilate) the segmented regions.")
+            "Shrink (erode) or grow (dilate) the segmented regions."),
+            ("Close Gaps:", 0, 20, 0, settings_mgr.get_session_setting("close_gaps", 0), "close_gaps",
+            "Close small gaps between adjacent segmented objects.")
         ]
         
         for i, (label_text, min_val, max_val, default_val, current_val, attr_prefix, tooltip) in enumerate(slider_configs):
@@ -2859,7 +2859,7 @@ class MainWindow(QMainWindow):
             )
             if reply != QMessageBox.Yes:
                 return
-          
+
         self.load_file(file_path)
         
     def load_file(self, file_path):
@@ -3313,6 +3313,10 @@ Examples:
         if not os.path.exists(file_to_load):
             print(f"Error: File not found: {file_to_load}")
             return
+        file_to_load = os.path.abspath(file_to_load)
+
+    # Make relative paths (temp/, checkpoints/, settings, logs) resolve against the app folder
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
     app = QApplication(sys.argv)
     app.setWindowIcon(get_icon())

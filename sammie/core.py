@@ -535,7 +535,7 @@ def resize_to_limit(image, max_size, multiple=8, mask=False, interpolation=None,
 # Mask postprocessing utilities
 # .........................................................................................
 
-def apply_mask_postprocessing(mask, include_grow=True):
+def apply_mask_postprocessing(mask):
     """Apply postprocessing to a mask using current session settings"""
     settings_mgr = get_settings_manager()
 
@@ -550,7 +550,7 @@ def apply_mask_postprocessing(mask, include_grow=True):
         mask = remove_small_dots(mask, dots)
     if border_fix > 0:
         mask = apply_border_fix(mask, border_fix)
-    if include_grow and grow != 0:
+    if grow != 0:
         mask = grow_shrink(mask, grow)
 
     return mask
@@ -690,18 +690,12 @@ def close_inter_object_gaps(masks_dict, gap_size):
 def apply_multi_mask_postprocessing(masks_dict):
     """
     Apply segmentation postprocessing to a dict of {object_id: mask}. Each object is
-    processed on its own; inter-object gap closing runs between cleanup and grow/shrink.
+    processed on its own, then gaps between objects are closed as the final step, so the
+    gap size refers to what is left after grow/shrink.
     """
-    settings_mgr = get_settings_manager()
-    close_gaps = settings_mgr.get_session_setting("close_gaps", 0)
-
-    if close_gaps <= 0 or len(masks_dict) < 2:
-        return {oid: apply_mask_postprocessing(m) for oid, m in masks_dict.items()}
-
-    cleaned = {oid: apply_mask_postprocessing(m, include_grow=False) for oid, m in masks_dict.items()}
-    closed = close_inter_object_gaps(cleaned, close_gaps)
-    grow = settings_mgr.get_session_setting("grow", 0)
-    return {oid: grow_shrink(m, grow) if grow != 0 else m for oid, m in closed.items()}
+    processed = {oid: apply_mask_postprocessing(m) for oid, m in masks_dict.items()}
+    close_gaps = get_settings_manager().get_session_setting("close_gaps", 0)
+    return close_inter_object_gaps(processed, close_gaps)
 
 
 def load_postprocessed_masks_for_frame(frame_number, object_ids, return_combined=True, object_id_filter=None):
