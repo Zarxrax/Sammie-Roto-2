@@ -267,13 +267,13 @@ class PointManager(CallbackMixin):
 
         if removed_count > 0:
             # Remove mask files for this object across all frames
-            for point in points_to_remove:
-                mask_filename = os.path.join(mask_dir, f'{point["frame"]:05d}', f'{object_id}.png')
-                matting_filename = os.path.join(matting_dir, f'{point["frame"]:05d}', f'{object_id}.png')
-                if os.path.exists(mask_filename):
-                    os.remove(mask_filename)
-                if os.path.exists(matting_filename):
-                    os.remove(matting_filename)
+            for folder in (mask_dir, matting_dir):
+                if not os.path.isdir(folder):
+                    continue
+                for frame_name in os.listdir(folder):
+                    path = os.path.join(folder, frame_name, f'{object_id}.png')
+                    if os.path.exists(path):
+                        os.remove(path)
             settings_mgr = get_settings_manager()
             settings_mgr.save_points(self.points)
             self._notify('clear_object', object_id=object_id, count=removed_count, points=points_to_remove)
@@ -324,13 +324,95 @@ def load_base_frame(frame_number):
         return None
 
 
+# Combined matting (the "Combine All Objects" option) saves its single matte under
+# its own filename instead of borrowing an object ID, so it can never collide with
+# a real object (SAM2 object IDs are allowed to be 0).
+COMBINED_MATTE_NAME = "combined"
+
+# Pseudo object ID used by the viewer/export code to request the combined matte
+# explicitly. -1 already means "all objects" in the export code, so use -2.
+COMBINED_OBJECT_ID = -2
+
+
+def object_label(object_id):
+    """Human-readable label for an object ID, for progress text and messages."""
+    return "combined matte" if object_id == COMBINED_OBJECT_ID else f"object {object_id}"
+
+
+def matte_stem(object_id):
+    """File name stem for an object's mask/matte: '<id>', or 'combined' for the combined matte."""
+    return COMBINED_MATTE_NAME if object_id == COMBINED_OBJECT_ID else str(object_id)
+
+
+def matte_filename(object_id):
+    """File name of an object's mask/matte: '<id>.png', or 'combined.png' for the combined matte."""
+    return f"{matte_stem(object_id)}.png"
+
+
+def combined_matte_path(frame_number):
+    """Path of the combined matte for a frame (the file may not exist)."""
+    return os.path.join(matting_dir, f"{frame_number:05d}", matte_filename(COMBINED_OBJECT_ID))
+
+
 def has_combined_matte(frame_number):
+    """True if a combined matte (matting/<frame>/combined.png) exists on disk for this frame."""
+    return os.path.exists(combined_matte_path(frame_number))
+
+
+def frames_missing_split_masks(object_ids, start_frame, end_frame):
     """
-    True if a combined matte (saved as object 0) exists on disk for this frame.
-    Combined matting writes its single matte as matting/<frame>/0.png even when
-    0 is not one of the point object IDs.
+    Check which objects can be split out of the combined matte over a frame range.
+
+    Splitting object N out of a combined matte needs N's segmentation mask. For every
+    frame in the range that has a combined matte, each object must either have its own
+    matte file (no split needed) or have a segmentation mask file. Only file existence
+    is checked: a blank mask is a legitimate "object not visible on this frame".
+
+    Returns {object_id: [frame numbers missing a segmentation mask]}, containing only
+    the objects that cannot be split. An empty dict means every object can be split
+    (or no frame in the range has a combined matte).
     """
-    return os.path.exists(os.path.join(matting_dir, f"{frame_number:05d}", "0.png"))
+    missing = {}
+    for frame_number in range(start_frame, end_frame + 1):
+        if not has_combined_matte(frame_number):
+            continue
+        frame_name = f"{frame_number:05d}"
+        for object_id in object_ids:
+            if os.path.exists(os.path.join(matting_dir, frame_name, matte_filename(object_id))):
+                continue  # real per-object matte on this frame
+            if not os.path.exists(os.path.join(mask_dir, frame_name, matte_filename(object_id))):
+                missing.setdefault(object_id, []).append(frame_number)
+    return missing
+
+
+def matted_frame_numbers():
+    """Sorted frame numbers that have a matting folder on disk."""
+    if not os.path.isdir(matting_dir):
+        return []
+    return sorted(
+        int(name) for name in os.listdir(matting_dir)
+        if name.isdigit() and os.path.isdir(os.path.join(matting_dir, name))
+    )
+
+
+def list_matte_ids(frame_number):
+    """
+    Object IDs that have a matte on disk for a frame, sorted. The combined matte is
+    reported as COMBINED_OBJECT_ID.
+    """
+    frame_dir = os.path.join(matting_dir, f"{frame_number:05d}")
+    if not os.path.isdir(frame_dir):
+        return []
+    ids = []
+    for f in os.listdir(frame_dir):
+        stem, ext = os.path.splitext(f)
+        if ext.lower() != ".png":
+            continue
+        if stem.isdigit():
+            ids.append(int(stem))
+        elif stem == COMBINED_MATTE_NAME:
+            ids.append(COMBINED_OBJECT_ID)
+    return sorted(ids)
 
 
 def load_masks_for_frame(frame_number, points, return_combined=True, object_id_filter=None, folder=None):
@@ -341,7 +423,8 @@ def load_masks_for_frame(frame_number, points, return_combined=True, object_id_f
         frame_number (int): Frame number to load masks for
         points (list): List of point dictionaries containing object_id information
         return_combined (bool): If True, return single combined mask. If False, return dict of individual masks.
-        object_id_filter (int): only load masks for a specific object id
+        object_id_filter (int): only load masks for a specific object id. Pass
+            COMBINED_OBJECT_ID to load only the combined matte (matting folder only).
         folder: which mask folder to get images from; defaults to mask_dir
 
     Returns:
@@ -354,10 +437,9 @@ def load_masks_for_frame(frame_number, points, return_combined=True, object_id_f
     # Get unique object IDs from points
     object_ids = list(set(p['object_id'] for p in points if 'object_id' in p))
 
-    # Combined matting saves its single matte as object 0, which may not be one of
-    # the point object IDs. Make it visible to the lookup even if there are no points for object 0.
-    if object_ids and folder == matting_dir and 0 not in object_ids and has_combined_matte(frame_number):
-        object_ids.append(0)
+    # The combined matte is not tied to any point object; treat it as one more entry.
+    if object_ids and folder == matting_dir and has_combined_matte(frame_number):
+        object_ids.append(COMBINED_OBJECT_ID)
 
     # Filter by specific object ID if requested
     if object_id_filter is not None:
@@ -370,7 +452,7 @@ def load_masks_for_frame(frame_number, points, return_combined=True, object_id_f
 
     # Load each mask file
     for object_id in object_ids:
-        mask_filename = os.path.join(folder, f"{frame_number:05d}", f"{object_id}.png")
+        mask_filename = os.path.join(folder, f"{frame_number:05d}", matte_filename(object_id))
         if os.path.exists(mask_filename):
             mask = cv2.imread(mask_filename, cv2.IMREAD_GRAYSCALE)
             if mask is not None:
@@ -449,44 +531,11 @@ def resize_to_limit(image, max_size, multiple=8, mask=False, interpolation=None,
     return image
 
 
-def load_combined_mask(frame_number, object_ids, folder=None):
-    """
-    Load and union the mask files for the given object IDs on one frame. 
-    This assumes masks are binary, so it used by the segmentation pipeline.
-
-    Args:
-        frame_number: frame index
-        object_ids: iterable of object IDs to combine
-        folder: mask folder to read from (defaults to mask_dir)
-
-    Returns:
-        (combined_mask, loaded_count) — combined_mask is a single-channel
-        uint8 numpy array, or None if no mask file could be read for any of
-        the requested object IDs. loaded_count is how many masks contributed.
-    """
-    if folder is None:
-        folder = mask_dir
-
-    combined_mask = None
-    loaded_count = 0
-    for object_id in object_ids:
-        mask_path = os.path.join(folder, f"{frame_number:05d}", f"{object_id}.png")
-        if not os.path.exists(mask_path):
-            continue
-        m = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
-        if m is None:
-            continue
-        loaded_count += 1
-        combined_mask = m if combined_mask is None else np.maximum(combined_mask, m)
-
-    return combined_mask, loaded_count
-
-
 # .........................................................................................
 # Mask postprocessing utilities
 # .........................................................................................
 
-def apply_mask_postprocessing(mask):
+def apply_mask_postprocessing(mask, include_grow=True):
     """Apply postprocessing to a mask using current session settings"""
     settings_mgr = get_settings_manager()
 
@@ -501,7 +550,7 @@ def apply_mask_postprocessing(mask):
         mask = remove_small_dots(mask, dots)
     if border_fix > 0:
         mask = apply_border_fix(mask, border_fix)
-    if grow != 0:
+    if include_grow and grow != 0:
         mask = grow_shrink(mask, grow)
 
     return mask
@@ -640,102 +689,41 @@ def close_inter_object_gaps(masks_dict, gap_size):
 
 def apply_multi_mask_postprocessing(masks_dict):
     """
-    Apply segmentation postprocessing across a dict of {object_id: mask}
-    so inter-object gap closing runs before shrink/grow.
+    Apply segmentation postprocessing to a dict of {object_id: mask}. Each object is
+    processed on its own; inter-object gap closing runs between cleanup and grow/shrink.
     """
-    if not masks_dict:
-        return {}
-
     settings_mgr = get_settings_manager()
-    holes = settings_mgr.get_session_setting("holes", 0)
-    dots = settings_mgr.get_session_setting("dots", 0)
-    border_fix = settings_mgr.get_session_setting("border_fix", 0)
     close_gaps = settings_mgr.get_session_setting("close_gaps", 0)
+
+    if close_gaps <= 0 or len(masks_dict) < 2:
+        return {oid: apply_mask_postprocessing(m) for oid, m in masks_dict.items()}
+
+    cleaned = {oid: apply_mask_postprocessing(m, include_grow=False) for oid, m in masks_dict.items()}
+    closed = close_inter_object_gaps(cleaned, close_gaps)
     grow = settings_mgr.get_session_setting("grow", 0)
-
-    processed = {}
-    for oid, mask in masks_dict.items():
-        if mask is None:
-            continue
-        m = mask
-        if holes > 0:
-            m = fill_small_holes(m, holes)
-        if dots > 0:
-            m = remove_small_dots(m, dots)
-        if border_fix > 0:
-            m = apply_border_fix(m, border_fix)
-        processed[oid] = m
-
-    if close_gaps > 0 and len(processed) >= 2:
-        processed = close_inter_object_gaps(processed, close_gaps)
-
-    if grow != 0:
-        processed = {oid: grow_shrink(m, grow) for oid, m in processed.items()}
-
-    return processed
+    return {oid: grow_shrink(m, grow) if grow != 0 else m for oid, m in closed.items()}
 
 
-def load_postprocessed_masks_for_frame(
-    frame_number, object_ids=None, return_combined=True, object_id_filter=None, folder=None
-):
+def load_postprocessed_masks_for_frame(frame_number, object_ids, return_combined=True, object_id_filter=None):
     """
-    Load segmentation masks for a frame and apply session postprocessing,
-    including inter-object gap closing across sibling masks when enabled.
+    Load segmentation masks for a frame and postprocess each object individually.
+    object_ids must list every object that should take part (gap closing needs the
+    neighbouring objects); object_id_filter then selects which one to return.
+    Returns the union of the processed masks (None if there are none), or the dict
+    {object_id: mask} if return_combined is False.
     """
-    if folder is None:
-        folder = mask_dir
+    close_gaps = get_settings_manager().get_session_setting("close_gaps", 0)
+    load_ids = set(object_ids)
+    if close_gaps <= 0 and object_id_filter is not None:
+        load_ids &= {object_id_filter}  # neighbours only matter when closing gaps
 
-    frame_dir = os.path.join(folder, f"{frame_number:05d}")
-    settings_mgr = get_settings_manager()
-    close_gaps = settings_mgr.get_session_setting("close_gaps", 0)
+    masks = load_masks_for_frame(frame_number, [{'object_id': oid} for oid in load_ids], return_combined=False)
+    masks = apply_multi_mask_postprocessing(masks)
 
-    discovered_ids = []
-    if os.path.isdir(frame_dir):
-        for filename in sorted(os.listdir(frame_dir)):
-            stem, ext = os.path.splitext(filename)
-            if ext.lower() == ".png" and stem.isdigit():
-                discovered_ids.append(int(stem))
-
-    requested_ids = list(dict.fromkeys(object_ids)) if object_ids is not None else discovered_ids
-
-    if close_gaps > 0:
-        load_ids = list(dict.fromkeys(discovered_ids + requested_ids))
-        raw_masks = {}
-        for oid in load_ids:
-            mask_path = os.path.join(frame_dir, f"{oid}.png")
-            if os.path.exists(mask_path):
-                m = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
-                if m is not None:
-                    raw_masks[oid] = m
-        processed = apply_multi_mask_postprocessing(raw_masks)
-    else:
-        if object_id_filter is not None:
-            load_ids = [object_id_filter] if (object_ids is None or object_id_filter in requested_ids) else []
-        else:
-            load_ids = requested_ids
-
-        processed = {}
-        for oid in load_ids:
-            mask_path = os.path.join(frame_dir, f"{oid}.png")
-            if os.path.exists(mask_path):
-                m = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
-                if m is not None:
-                    processed[oid] = apply_mask_postprocessing(m)
-
-    if object_id_filter is not None:
-        return processed.get(object_id_filter)
-
-    selected = [processed[oid] for oid in requested_ids if oid in processed]
-    if not selected:
-        return None if return_combined else {}
-
-    if return_combined:
-        combined = selected[0].copy()
-        for m in selected[1:]:
-            combined = np.maximum(combined, m)
-        return combined
-
-    return {oid: processed[oid] for oid in requested_ids if oid in processed}
+    keep = [oid for oid in dict.fromkeys(object_ids) if object_id_filter in (None, oid) and oid in masks]
+    if not return_combined:
+        return {oid: masks[oid] for oid in keep}
+    return np.maximum.reduce([masks[oid] for oid in keep]) if keep else None
 
 
 def change_gamma(mask, gamma_value):

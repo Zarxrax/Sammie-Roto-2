@@ -2360,7 +2360,7 @@ class MainWindow(QMainWindow):
         """Run matting process"""
         self.settings_mgr.save_session_settings()
         count = len(self.point_manager.points)
-        matting_model = self.settings_mgr.get_session_setting("matany_model", "MatAnyone-E")
+        matting_model = self.settings_mgr.get_session_setting("matany_model", "MatAnyone2")
         combined=self.settings_mgr.get_session_setting("matany_combined", False)
 
         # Don't allow VideoMama on CPU
@@ -2847,7 +2847,19 @@ class MainWindow(QMainWindow):
             file_error_text = f"File type '{file_ext}' is not supported.\n\n Supported formats: {', '.join(supported_extensions)}"
             show_message_dialog(self, title="Unsupported File", message=file_error_text, type="warning")
             return
-        
+
+        # Warn the user if there are existing points or masks that will be discarded
+        if len(self.point_manager.points) > 0 or self.sam_manager.propagated or self.matany_manager.propagated:
+            reply = QMessageBox.question(
+                self,
+                "Load New File",
+                "Loading a new file will discard your current points and masks.\n\nContinue?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+          
         self.load_file(file_path)
         
     def load_file(self, file_path):
