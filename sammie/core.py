@@ -11,12 +11,28 @@ from sammie.settings_manager import get_settings_manager
 # Global variables
 # .........................................................................................
 
-temp_dir = "temp"
+# Anchor runtime data to the application folder so it never depends on the
+# current working directory (rmtree is called on these paths).
+APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+temp_dir = os.path.join(APP_ROOT, "temp")
 frames_dir = os.path.join(temp_dir, "frames")
 mask_dir = os.path.join(temp_dir, "masks")
 backup_dir = os.path.join(temp_dir, "masks_backup")
 matting_dir = os.path.join(temp_dir, "matting")
 removal_dir = os.path.join(temp_dir, "removal")
+
+def imwrite(path, image, params=None):
+    """cv2.imwrite that fails loudly.
+
+    cv2.imwrite returns False instead of raising when it cannot write (disk
+    full, missing folder, no permission, unsupported extension), which would
+    otherwise drop frames, masks or mattes silently.
+    """
+    ok = cv2.imwrite(path, image, params) if params is not None else cv2.imwrite(path, image)
+    if not ok:
+        raise IOError(f"Could not write image: {path} (disk full, no permission or unsupported format?)")
+    return True
+
 
 PALETTE = [
     (128, 0, 0), (0, 128, 0), (128, 128, 0), (0, 0, 128), (128, 0, 128), (0, 128, 128),

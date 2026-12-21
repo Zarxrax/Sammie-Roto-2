@@ -211,12 +211,17 @@ class RemovalManager(core.CallbackMixin):
         extension = core.get_frame_extension()
 
         # Save processed frames
-        for i, frame in enumerate(output):
-            frame_number = start_frame + i
-            composited = self.composite_removal_over_original(frame, frame_number, points)
-            output_path = os.path.join(core.removal_dir, f"{frame_number:05d}.{extension}")
-            frame_bgr = cv2.cvtColor(composited, cv2.COLOR_RGB2BGR)
-            cv2.imwrite(output_path, frame_bgr)
+        try:
+            for i, frame in enumerate(output):
+                frame_number = start_frame + i
+                composited = self.composite_removal_over_original(frame, frame_number, points)
+                output_path = os.path.join(core.removal_dir, f"{frame_number:05d}.{extension}")
+                frame_bgr = cv2.cvtColor(composited, cv2.COLOR_RGB2BGR)
+                core.imwrite(output_path, frame_bgr)
+        except OSError:
+            self.propagated = False
+            progress_dialog.close()
+            raise
 
         if frame_count == frames_to_process:  # only set propagated if the whole video was processed
             self.propagated = True
@@ -562,7 +567,7 @@ class RemovalManager(core.CallbackMixin):
             composited = self.composite_removal_over_original(frame, frame_number, points)
             output_path = os.path.join(core.removal_dir, f"{frame_number:05d}.{extension}")
             frame_bgr = cv2.cvtColor(composited, cv2.COLOR_RGB2BGR)
-            cv2.imwrite(output_path, frame_bgr)
+            core.imwrite(output_path, frame_bgr)
 
         try:
             self.propainterx_pipeline.run(
@@ -574,7 +579,7 @@ class RemovalManager(core.CallbackMixin):
             progress_dialog.close()
             self.unload_propainterx_model()
             return 0
-        except RuntimeError as e:
+        except (RuntimeError, OSError):
             self.propagated = False
             progress_dialog.close()
             self.unload_propainterx_model()

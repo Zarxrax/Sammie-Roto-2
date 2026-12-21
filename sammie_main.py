@@ -69,6 +69,26 @@ def log_exception(exc_type, exc_value, exc_traceback):
         except:
             pass
 
+    # Uncaught I/O errors (disk full, no permission...) mean frames, masks or
+    # mattes were not saved: tell the user instead of only logging it.
+    if issubclass(exc_type, OSError):
+        report_io_error(exc_value)
+
+
+def report_io_error(error, parent=None):
+    """Show a warning dialog for a file I/O error (if a GUI is running)."""
+    print(f"I/O error: {error}")
+    if QApplication.instance() is None:
+        return
+    try:
+        show_message_dialog(
+            parent or QApplication.activeWindow(), title="File Error",
+            message=f"Could not read or write project files:\n\n{error}\n\n"
+                    "Check free disk space and folder permissions. The result may be incomplete.",
+            type="warning")
+    except Exception:
+        pass  # never let error reporting crash the app
+
 # ==================== ICON HELPER ====================
 def get_icon():
     base_dir = Path(__file__).resolve().parent
@@ -1137,7 +1157,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self, initial_file=None):
         super().__init__()
-        self.settings_mgr = initialize_settings()
+        self.settings_mgr = initialize_settings(core.temp_dir)  # same folder as frames/masks
         self.setWindowTitle(f"Sammie-Roto {__version__}")
         self.setWindowIcon(get_icon())
         self.is_playing = False
@@ -2390,6 +2410,8 @@ class MainWindow(QMainWindow):
                 QApplication.processEvents()
                 progress.close()
                 self.matany_manager.run_matting(self.point_manager.points, parent_window=self, combined=combined)
+            except OSError as e:
+                report_io_error(e, self)
             except Exception as e:
                 if "out of memory" in str(e):
                     show_message_dialog(self, title="Error", message="An out of memory error occurred. Please try again with lower settings." , type="warning")
@@ -2433,6 +2455,8 @@ class MainWindow(QMainWindow):
                 self.sam_manager.offload_model_to_cpu()
                 QApplication.processEvents()
                 self.removal_manager.run_object_removal_minimax(self.point_manager.points, parent_window=self)
+            except OSError as e:
+                report_io_error(e, self)
             except Exception as e:
                 if "out of memory" in str(e):
                     show_message_dialog(self, title="Error", message="An out of memory error occurred. Please try again with lower settings." , type="warning")
@@ -2454,6 +2478,8 @@ class MainWindow(QMainWindow):
                 self.sam_manager.offload_model_to_cpu()
                 QApplication.processEvents()
                 self.removal_manager.run_object_removal_propainterx(self.point_manager.points, parent_window=self)
+            except OSError as e:
+                report_io_error(e, self)
             except Exception as e:
                 if "out of memory" in str(e).lower():
                     show_message_dialog(self, title="Error", message="An out of memory error occurred. Please try again with lower settings." , type="warning")
@@ -2931,6 +2957,8 @@ class MainWindow(QMainWindow):
                 print(f"Failed to load file: {file_path}")
                 return False
                 
+        except OSError as e:
+            report_io_error(e, self)
         except Exception as e:
             print(f"Error loading file {file_path}: {e}")
             return False

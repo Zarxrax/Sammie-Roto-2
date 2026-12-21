@@ -22,6 +22,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from tqdm import tqdm
 from PySide6.QtCore import Qt
+from sammie import core
 from PySide6.QtWidgets import QProgressDialog, QApplication
 from sammie import core
 
@@ -232,7 +233,7 @@ def replace_object_masks(name, group_frames):
         if len(imgs) >= 3:
             median = np.partition(np.stack(imgs), len(imgs) // 2, axis=0)[len(imgs) // 2]
             for p in paths:
-                cv2.imwrite(p, median)
+                core.imwrite(p, median)
             return
 
     for p in paths[1:]:

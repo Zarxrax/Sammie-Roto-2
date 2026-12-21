@@ -319,6 +319,7 @@ class MatAnyManager(MattingManager):
         images = self._collect_image_paths(start_frame, end_frame)
 
         operations_completed = 0
+        failed = False
 
         # Process each object with its keyframes
         for object_id, keyframes in object_keyframes.items():
@@ -328,13 +329,21 @@ class MatAnyManager(MattingManager):
             pbar.set_description(core.object_label(object_id).capitalize())
 
             # Process segments for this object
-            success = self._process_object_with_keyframes(
-                images, object_id, keyframes, end_frame + 1, device,
-                progress_dialog, operations_completed, total_operations, pbar, parent_window,
-                start_frame=start_frame, combine_ids=combine_ids
-            )
+            try:
+                success = self._process_object_with_keyframes(
+                    images, object_id, keyframes, end_frame + 1, device,
+                    progress_dialog, operations_completed, total_operations, pbar, parent_window,
+                    start_frame=start_frame, combine_ids=combine_ids
+                )
+            except Exception:
+                # e.g. a matte could not be written: close progress UI and let the caller report it
+                pbar.close()
+                progress_dialog.close()
+                self.propagated = False
+                raise
 
             if not success:
+                failed = not progress_dialog.wasCanceled()
                 break
 
             # Update operations completed for this object
@@ -355,6 +364,11 @@ class MatAnyManager(MattingManager):
 
         if progress_dialog.wasCanceled():
             print("Matting cancelled")
+            self.propagated = False
+            progress_dialog.close()
+            return 0
+        elif failed:
+            print("Matting failed, see the messages above")
             self.propagated = False
             progress_dialog.close()
             return 0
@@ -467,11 +481,13 @@ class MatAnyManager(MattingManager):
 
             mat_filename = os.path.join(core.matting_dir, f"{frame_number:05d}", core.matte_filename(object_id))
             os.makedirs(os.path.dirname(mat_filename), exist_ok=True)
-            cv2.imwrite(mat_filename, mat)
+            core.imwrite(mat_filename, mat)
             return True
 
         except Exception as e:
             pbar.write(f"Error processing single frame: {e}")
+            if isinstance(e, OSError):
+                raise
             return False
 
     def _process_forward(self, images, mask, object_id, start_frame, original_size, device, progress_dialog,
@@ -543,7 +559,7 @@ class MatAnyManager(MattingManager):
                 # Save matte
                 mat_filename = os.path.join(core.matting_dir, f"{frame_number:05d}", core.matte_filename(object_id))
                 os.makedirs(os.path.dirname(mat_filename), exist_ok=True)
-                cv2.imwrite(mat_filename, mat)
+                core.imwrite(mat_filename, mat)
                 core.DeviceManager.clear_cache()
 
                 # Update display at the specified frequency
@@ -569,6 +585,8 @@ class MatAnyManager(MattingManager):
         except Exception as e:
             pbar.write(f"Error in forward processing: {e}")
             self._force_display_update(parent_window, last_frame_number)
+            if isinstance(e, OSError):
+                raise
             return False
 
     def _process_backward(self, images, mask, object_id, start_frame, original_size, device, progress_dialog,
@@ -617,7 +635,7 @@ class MatAnyManager(MattingManager):
                 # Save matte
                 mat_filename = os.path.join(core.matting_dir, f"{frame_number:05d}", core.matte_filename(object_id))
                 os.makedirs(os.path.dirname(mat_filename), exist_ok=True)
-                cv2.imwrite(mat_filename, mat)
+                core.imwrite(mat_filename, mat)
                 core.DeviceManager.clear_cache()
 
                 # Update display at the specified frequency
@@ -643,6 +661,8 @@ class MatAnyManager(MattingManager):
         except Exception as e:
             pbar.write(f"Error in backward processing: {e}")
             self._force_display_update(parent_window, last_frame_number)
+            if isinstance(e, OSError):
+                raise
             return False
 
 
@@ -1097,7 +1117,7 @@ class VideoMaMaManager(MattingManager):
                     abs_blend_frame = abs_start + i
                     mat_filename = os.path.join(core.matting_dir, f"{abs_blend_frame:05d}", core.matte_filename(object_id))
                     os.makedirs(os.path.dirname(mat_filename), exist_ok=True)
-                    cv2.imwrite(mat_filename, blended)
+                    core.imwrite(mat_filename, blended)
             # -----------------------------------------
 
             # Collect the last `overlap` committed alphas (original resolution) for the
@@ -1122,7 +1142,7 @@ class VideoMaMaManager(MattingManager):
  
                 mat_filename = os.path.join(core.matting_dir, f"{abs_frame:05d}", core.matte_filename(object_id))
                 os.makedirs(os.path.dirname(mat_filename), exist_ok=True)
-                cv2.imwrite(mat_filename, final_alpha)
+                core.imwrite(mat_filename, final_alpha)
  
                 if abs_frame % display_update_frequency == 0:
                     try:

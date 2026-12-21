@@ -560,13 +560,23 @@ if __name__ == "__main__":
         os.makedirs(spec.dest_dir, exist_ok=True)
         print(f"Downloading {spec.filename} to {spec.dest_dir}...")
  
-        r = requests.get(spec.url, stream=True)
+        try:
+            r = requests.get(spec.url, stream=True, timeout=(10, 60))
+            r.raise_for_status()
+        except requests.RequestException as exc:
+            sys.exit(f"Error while downloading {spec.filename}: {exc}")
         total_size = int(r.headers.get("content-length", 0))
         t = tqdm(total=total_size, unit="iB", unit_scale=True)
         with open(spec.part_path, "wb") as f:
-            for data in r.iter_content(1024 * 1024):
-                t.update(len(data))
-                f.write(data)
+            try:
+                for data in r.iter_content(1024 * 1024):
+                    t.update(len(data))
+                    f.write(data)
+            except requests.RequestException as exc:
+                t.close()
+                f.close()
+                spec.part_path.unlink(missing_ok=True)
+                sys.exit(f"Error while downloading {spec.filename}: {exc}")
         t.close()
         if total_size != 0 and t.n != total_size:
             spec.part_path.unlink(missing_ok=True)
