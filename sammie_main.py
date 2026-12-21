@@ -1157,7 +1157,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self, initial_file=None):
         super().__init__()
-        self.settings_mgr = initialize_settings(core.temp_dir)  # same folder as frames/masks
+        self.settings_mgr = initialize_settings()
         self.setWindowTitle(f"Sammie-Roto {__version__}")
         self.setWindowIcon(get_icon())
         self.is_playing = False

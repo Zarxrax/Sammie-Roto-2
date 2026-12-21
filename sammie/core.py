@@ -11,10 +11,7 @@ from sammie.settings_manager import get_settings_manager
 # Global variables
 # .........................................................................................
 
-# Anchor runtime data to the application folder so it never depends on the
-# current working directory (rmtree is called on these paths).
-APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-temp_dir = os.path.join(APP_ROOT, "temp")
+temp_dir = "temp"
 frames_dir = os.path.join(temp_dir, "frames")
 mask_dir = os.path.join(temp_dir, "masks")
 backup_dir = os.path.join(temp_dir, "masks_backup")
