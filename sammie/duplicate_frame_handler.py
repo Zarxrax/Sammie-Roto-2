@@ -22,7 +22,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from tqdm import tqdm
 from PySide6.QtCore import Qt
-from sammie import core
 from PySide6.QtWidgets import QProgressDialog, QApplication
 from sammie import core
 
