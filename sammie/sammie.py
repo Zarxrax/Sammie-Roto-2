@@ -238,7 +238,7 @@ class SamManager(core.CallbackMixin):
                 mask = (out_mask_logits[i] > 0.0).cpu().numpy().squeeze()
                 mask = (mask * 255).astype(np.uint8)
                 os.makedirs(os.path.dirname(mask_filename), exist_ok=True)
-                cv2.imwrite(mask_filename, mask)
+                core.imwrite(mask_filename, mask)
 
             # Notify that segmentation is complete
             self._notify('segmentation_complete', frame=frame_number, object_id=object_id, out_obj_ids=out_obj_ids)
@@ -337,7 +337,9 @@ class SamManager(core.CallbackMixin):
                     mask = (mask * 255).astype(np.uint8)
                     try:
                         os.makedirs(os.path.dirname(mask_filename), exist_ok=True)
-                        cv2.imwrite(mask_filename, mask)
+                        core.imwrite(mask_filename, mask)
+                    except OSError:
+                        raise  # disk/permission problem: surface it, don't leave stale masks silently
                     except Exception as e:
                         print(f"Error saving mask for frame {frame_number}, object {out_obj_id}: {e}")
 
@@ -384,7 +386,7 @@ class SamManager(core.CallbackMixin):
                 mask = (out_mask_logits[i] > 0.0).cpu().numpy().squeeze()
                 mask = (mask * 255).astype(np.uint8)
                 os.makedirs(os.path.dirname(mask_filename), exist_ok=True)
-                cv2.imwrite(mask_filename, mask)
+                core.imwrite(mask_filename, mask)
 
             last_frame_idx = out_frame_idx
 
@@ -1106,11 +1108,13 @@ def load_video(video_file, parent_window):
                 break
             path, frame = item
             try:
-                cv2.imwrite(path, frame)
+                core.imwrite(path, frame)
             except Exception as e:
                 print(f"Error writing {path}: {e}")
+                write_errors.append(str(e))
             save_q.task_done()
 
+    write_errors = []  # filled by writer threads; list.append is thread-safe
     writers = []
     for _ in range(num_workers):
         t = threading.Thread(target=save_worker, daemon=True)
@@ -1141,7 +1145,7 @@ def load_video(video_file, parent_window):
                 progress_dialog.setValue(frame_count * 100 // total_frames)
             QApplication.processEvents()
 
-            if progress_dialog.wasCanceled():
+            if progress_dialog.wasCanceled() or write_errors:
                 cancelled = True
                 break
 
@@ -1162,6 +1166,8 @@ def load_video(video_file, parent_window):
         if os.path.exists(core.temp_dir):
             shutil.rmtree(core.temp_dir)
         progress_dialog.close()
+        if write_errors:
+            raise IOError(f"Video import aborted, failed to write frames: {write_errors[0]}")
         print("Operation cancelled by user.")
         return 0
 
@@ -1170,6 +1176,12 @@ def load_video(video_file, parent_window):
         save_q.put(None)
     for t in writers:
         t.join()
+
+    if write_errors:
+        progress_dialog.close()
+        if os.path.exists(core.temp_dir):
+            shutil.rmtree(core.temp_dir)
+        raise IOError(f"Video import failed, {len(write_errors)} frame(s) not written: {write_errors[0]}")
 
     progress_dialog.setValue(100)
     progress_dialog.close()
@@ -1398,7 +1410,7 @@ def load_image_sequence(image_path, parent_window):
             shutil.copy(source_path, frame_filename)
         else:
             frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{app_frame_format}")
-            cv2.imwrite(frame_filename, image)
+            core.imwrite(frame_filename, image)
 
         progress_dialog.setValue((frame_count + 1) * 100 // len(files_to_load))
         QApplication.processEvents()
@@ -1464,43 +1476,56 @@ def restore_video_info():
 
 
 def load_project(file_name, parent_window):
-    if os.path.exists(core.temp_dir):
-        shutil.rmtree(core.temp_dir)
-    os.makedirs(core.temp_dir, exist_ok=True)
+    """Load a .sammie project.
+
+    The archive is validated and extracted into a staging folder first; the
+    current session in temp_dir is only replaced once extraction succeeded,
+    so a corrupt or unreadable project never destroys unsaved work.
+    """
+    staging_dir = core.temp_dir + ".loading"
+    if os.path.exists(staging_dir):
+        shutil.rmtree(staging_dir)
     progress = None
 
     try:
         with zipfile.ZipFile(file_name, 'r') as zipf:
+            bad_member = zipf.testzip()
+            if bad_member is not None:
+                raise zipfile.BadZipFile(f"Corrupt entry in project file: {bad_member}")
             file_list = zipf.namelist()
             total_files = len(file_list)
 
-        if total_files == 0:
-            return True
+            os.makedirs(staging_dir, exist_ok=True)
 
-        progress = QProgressDialog("Extracting files...", "", 0, total_files, parent_window)
-        progress.setWindowTitle("Extracting Backup")
-        progress.setCancelButton(None)
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)
-        progress.show()
-        QApplication.processEvents()
-
-        with zipfile.ZipFile(file_name, 'r') as zipf:
-            for i, file_name in enumerate(file_list):
-                progress.setValue(i)
-                progress.setLabelText(f"Extracting: {os.path.basename(file_name)}")
+            if total_files > 0:
+                progress = QProgressDialog("Extracting files...", "", 0, total_files, parent_window)
+                progress.setWindowTitle("Extracting Backup")
+                progress.setCancelButton(None)
+                progress.setWindowModality(Qt.WindowModal)
+                progress.setMinimumDuration(0)
+                progress.show()
                 QApplication.processEvents()
-                zipf.extract(file_name, core.temp_dir)
 
-        progress.setValue(total_files)
-        progress.setLabelText("Extraction completed!")
-        QApplication.processEvents()
+                for i, member in enumerate(file_list):
+                    progress.setValue(i)
+                    progress.setLabelText(f"Extracting: {os.path.basename(member)}")
+                    QApplication.processEvents()
+                    zipf.extract(member, staging_dir)
+
+                progress.setValue(total_files)
+                progress.setLabelText("Extraction completed!")
+                QApplication.processEvents()
+
+        # Extraction succeeded: swap the staged project in for the current session
+        if os.path.exists(core.temp_dir):
+            shutil.rmtree(core.temp_dir)
+        os.replace(staging_dir, core.temp_dir)
         return True
 
-    except Exception as e:
-        if progress:
-            progress.close()
-        raise e
+    except Exception:
+        if os.path.exists(staging_dir):
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
 
     finally:
         if progress:

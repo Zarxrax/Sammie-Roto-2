@@ -232,7 +232,7 @@ def replace_object_masks(name, group_frames):
         if len(imgs) >= 3:
             median = np.partition(np.stack(imgs), len(imgs) // 2, axis=0)[len(imgs) // 2]
             for p in paths:
-                cv2.imwrite(p, median)
+                core.imwrite(p, median)
             return
 
     for p in paths[1:]:
