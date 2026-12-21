@@ -35,6 +35,7 @@ class ApplicationSettings:
     default_holes: int = 0
     default_dots: int = 0
     default_border_fix: int = 0
+    default_close_gaps: int = 0
     default_grow: int = 0
     default_show_all_points: bool = True  # If True, show points from all frames
     
@@ -111,6 +112,7 @@ class SessionSettings:
     holes: int = 0
     dots: int = 0
     border_fix: int = 0
+    close_gaps: int = 0
     grow: int = 0
     
     # MatAnyone parameters
@@ -278,6 +280,7 @@ class SettingsManager:
             holes=self.app_settings.default_holes,
             dots=self.app_settings.default_dots,
             border_fix=self.app_settings.default_border_fix,
+            close_gaps=self.app_settings.default_close_gaps,
             grow=self.app_settings.default_grow,
             matany_grow=self.app_settings.default_matany_grow,
             matany_gamma=self.app_settings.default_matany_gamma,
@@ -352,6 +355,7 @@ class SettingsManager:
             'holes': self.session_settings.holes,
             'dots': self.session_settings.dots,
             'border_fix': self.session_settings.border_fix,
+            'close_gaps': self.session_settings.close_gaps,
             'grow': self.session_settings.grow
         }
     
