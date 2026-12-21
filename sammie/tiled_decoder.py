@@ -3,6 +3,11 @@
 Strip-tiled MatAnyone mask decoder, to matte at resolutions whose activations do
 not fit in VRAM.
 
+It is adaptive: the decoder first runs untiled, exactly as before (no slowdown when
+the frame fits). Only if that runs out of VRAM is the same call repeated with the
+fewest strips that fit (2, 3, 4, 6, ...), and that choice is kept for the rest of the
+clip. Recomputing the halo costs speed, so fewer, taller strips are faster.
+
 Nearly all of MatAnyone's VRAM at high resolution is taken by the mask decoder's
 full-resolution activations (the weights are ~140 MB and the memory bank is tiny).
 The decoder only uses local operations (1x1/3x3 convolutions, bilinear upsampling,
@@ -15,6 +20,7 @@ rounding.
 Strips are aligned to the 1/16 feature grid, so the area-downsampled features fed
 to the sensory update can be built strip by strip and concatenated exactly.
 """
+import math
 import types
 
 import torch
@@ -23,13 +29,9 @@ import torch.nn.functional as F
 from matanyone.model.group_modules import downsample_groups
 from matanyone.model.modules import _recurrent_update
 
-# Strip height and halo, in rows of the 1/16 feature grid (1 row = 16 pixels)
-DEFAULT_STRIP_ROWS = 16
+# Halo and smallest strip, in rows of the 1/16 feature grid (1 row = 16 pixels)
 DEFAULT_HALO_ROWS = 6  # 4 is exact in bf16; 6 is exact in fp32 too (measured)
-
-# Frames up to this many pixels run untiled (bit-identical to the original decoder);
-# 1920x1088 is 1080p after MatAnyone pads to a multiple of 16.
-DEFAULT_MIN_PIXELS = 1920 * 1088
+MIN_STRIP_ROWS = 4
 
 _SCALES = (2, 4, 8, 16)  # strides 8, 4, 2, 1 relative to the 1/16 grid
 
@@ -49,13 +51,12 @@ def _head(dec, p1, last_mask, seg_pass, sigmoid_residual):
 def tiled_decoder_forward(dec, ms_image_feat, memory_readout, sensory, *,
                           chunk_size=-1, update_sensory=True, seg_pass=False,
                           last_mask=None, sigmoid_residual=False,
-                          strip_rows=DEFAULT_STRIP_ROWS, halo_rows=DEFAULT_HALO_ROWS,
-                          min_pixels=DEFAULT_MIN_PIXELS):
+                          strip_rows, halo_rows=DEFAULT_HALO_ROWS):
     batch_size, num_objects = memory_readout.shape[:2]
-    h16, w16 = memory_readout.shape[-2:]
+    h16 = memory_readout.shape[-2]
 
-    # Small frames, per-object chunking, or a frame that fits in one strip: original code
-    if (h16 * w16 * 256 <= min_pixels) or (1 <= chunk_size < num_objects) or h16 <= strip_rows:
+    # Per-object chunking, or a frame that fits in one strip: original code
+    if (1 <= chunk_size < num_objects) or h16 <= strip_rows:
         return dec._untiled_forward(ms_image_feat, memory_readout, sensory,
                                     chunk_size=chunk_size, update_sensory=update_sensory,
                                     seg_pass=seg_pass, last_mask=last_mask,
@@ -125,21 +126,53 @@ def supports_tiling(model):
     return dec is not None and all(hasattr(dec, n) for n in needed) and hasattr(dec.sensory_update, "g1_conv")
 
 
-def enable_tiled_decoder(model, strip_rows=DEFAULT_STRIP_ROWS, halo_rows=DEFAULT_HALO_ROWS,
-                         min_pixels=DEFAULT_MIN_PIXELS):
-    """Make model.mask_decoder run in strips above min_pixels. Safe to call more than once.
-    Returns False (and leaves the model untouched) if the decoder is not supported."""
+def _next_strip_rows(strip_rows, h16, min_rows=MIN_STRIP_ROWS):
+    """Strip height for the next attempt after an out-of-memory, or None if none is left.
+    strip_rows 0 means untiled; strip counts go 2, 3, 4, 6, 9, ..."""
+    n = 1 if strip_rows == 0 else math.ceil(h16 / strip_rows)
+    while True:
+        n = max(n + 1, int(n * 1.5))
+        rows = math.ceil(h16 / n)
+        if rows < min_rows:
+            return None
+        if rows != strip_rows:
+            return rows
+
+
+def adaptive_decoder_forward(dec, ms_image_feat, memory_readout, sensory, **kwargs):
+    """Untiled when it fits; on out-of-memory, retry with the fewest strips that fit."""
+    h16, w16 = memory_readout.shape[-2:]
+    key = (tuple(memory_readout.shape), kwargs.get("chunk_size", -1))
+    strip_rows = dec._strip_plan.get(key, 0)
+    while True:
+        try:
+            if strip_rows == 0:
+                return dec._untiled_forward(ms_image_feat, memory_readout, sensory, **kwargs)
+            return tiled_decoder_forward(dec, ms_image_feat, memory_readout, sensory,
+                                         strip_rows=strip_rows, halo_rows=dec._halo_rows, **kwargs)
+        except torch.OutOfMemoryError:
+            nxt = _next_strip_rows(strip_rows, h16) if memory_readout.is_cuda else None
+            if nxt is None:
+                raise
+        # retry outside the except block, so the failed attempt's tensors are freed
+        torch.cuda.empty_cache()
+        strip_rows = dec._strip_plan[key] = nxt
+        print(f"Mask decoder: not enough VRAM at {w16 * 16}x{h16 * 16}, "
+              f"continuing in {math.ceil(h16 / strip_rows)} strips")
+
+
+def enable_tiled_decoder(model, halo_rows=DEFAULT_HALO_ROWS):
+    """Make model.mask_decoder fall back to strips when it runs out of VRAM. Safe to call
+    more than once. Returns False (and leaves the model untouched) if the decoder is not
+    supported."""
     if not supports_tiling(model):
         return False
     dec = model.mask_decoder
     if not hasattr(dec, "_untiled_forward"):
         dec._untiled_forward = dec.forward
-
-    def forward(self, *args, **kwargs):
-        return tiled_decoder_forward(self, *args, strip_rows=strip_rows, halo_rows=halo_rows,
-                                     min_pixels=min_pixels, **kwargs)
-
-    dec.forward = types.MethodType(forward, dec)
+    dec._strip_plan = {}  # (readout shape, chunk_size) -> strip rows; 0 = untiled
+    dec._halo_rows = halo_rows
+    dec.forward = types.MethodType(adaptive_decoder_forward, dec)
     return True
 
 

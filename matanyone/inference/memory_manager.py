@@ -107,31 +107,52 @@ class MemoryManager:
             return out.view(bs, num_objects, C, -1)
 
     # Dense readout builds an N_memory x HW similarity matrix, which grows with the square of
-    # the resolution (~4 GB per memory frame at 4K). Above this size (2 GiB: never reached
-    # at 1080p or below, which keeps those results bit-identical) it is computed in
-    # chunks of query positions; every query is independent (softmax/top-k run over the
-    # memory axis), so the result matches up to float rounding.
-    readout_chunk_bytes = 2 << 30
+    # the resolution (~4 GB per memory frame at 4K). When that does not fit in free VRAM it is
+    # computed in chunks of query positions, as large as fit; every query is independent
+    # (softmax/top-k run over the memory axis), so the result matches up to float rounding.
+    # When it fits, the original single-pass code runs, so results and speed are unchanged.
+    # get_similarity + top-k peak at two N x HW buffers (a_sq and two_ab; measured), in the
+    # matmul dtype: bf16/fp16 under autocast or with 16-bit keys, else fp32.
+    readout_buffers = 2
+    readout_vram_fraction = 0.8  # headroom for the estimate and fragmentation
 
-    def _query_chunk(self, num_memory: int, num_queries: int) -> int:
-        if num_memory * num_queries * 4 <= self.readout_chunk_bytes:
+    def _query_chunk(self, num_memory: int, num_queries: int, device: torch.device,
+                     key_dtype: torch.dtype = torch.float32) -> int:
+        """Most query positions whose similarity fits in free VRAM (all of them if they fit)."""
+        if device.type != 'cuda':
             return num_queries
-        return max(1, self.readout_chunk_bytes // (num_memory * 4))
+        half = key_dtype in (torch.float16, torch.bfloat16) or (
+            torch.is_autocast_enabled('cuda') and
+            torch.get_autocast_dtype('cuda') in (torch.float16, torch.bfloat16))
+        bytes_per_query = num_memory * self.readout_buffers * (2 if half else 4)
+        free = torch.cuda.mem_get_info(device)[0]
+        free += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+        fit = int(free * self.readout_vram_fraction) // bytes_per_query
+        return num_queries if fit >= num_queries else max(1, fit)
 
     def _chunked_dense_readout(self, memory_key, shrinkage, query_key, selection, uncert_mask, v):
-        """get_similarity -> top-k softmax -> _readout, over chunks of query positions."""
+        """get_similarity -> top-k softmax -> _readout, over chunks of query positions.
+        On out-of-memory the chunk is halved and the same chunk is computed again."""
         hw = query_key.shape[-1]
-        step = self._query_chunk(memory_key.flatten(start_dim=2).shape[-1], hw)
+        step = self._query_chunk(memory_key.flatten(start_dim=2).shape[-1], hw, query_key.device,
+                                 memory_key.dtype)
         flat_uncert = uncert_mask.flatten(start_dim=2) if uncert_mask is not None else None
         out = []
-        for i in range(0, hw, step):
-            um = flat_uncert[..., i:i + step] if flat_uncert is not None else None
-            similarity = get_similarity(memory_key, shrinkage, query_key[..., i:i + step],
-                                        selection[..., i:i + step], uncert_mask=um)
-            affinity = do_softmax(similarity, top_k=self.top_k, inplace=True)
-            del similarity
-            out.append(self._readout(affinity, v, um))
-            del affinity
+        i = 0
+        while i < hw:
+            try:
+                um = flat_uncert[..., i:i + step] if flat_uncert is not None else None
+                similarity = get_similarity(memory_key, shrinkage, query_key[..., i:i + step],
+                                            selection[..., i:i + step], uncert_mask=um)
+                affinity = do_softmax(similarity, top_k=self.top_k, inplace=True)
+                del similarity
+                out.append(self._readout(affinity, v, um))
+                del affinity
+                i += step
+            except torch.OutOfMemoryError:
+                if step == 1:
+                    raise
+                step = max(1, step // 2)
         return torch.cat(out, dim=-1)
 
     def _down(self, x: torch.Tensor, s: int) -> torch.Tensor:
@@ -328,17 +349,25 @@ class MemoryManager:
                 memory_key = self.work_mem.key[bucket_id]
                 shrinkage = self.work_mem.shrinkage[bucket_id]
                 chunk_queries = (not use_smp and not self.use_long_term and
-                                 self._query_chunk(memory_key.shape[-1], query_key.shape[-1]) < query_key.shape[-1])
+                                 self._query_chunk(memory_key.shape[-1], query_key.shape[-1],
+                                                   query_key.device, memory_key.dtype) < query_key.shape[-1])
                 if not use_smp and not chunk_queries:
-                    similarity = get_similarity(memory_key, shrinkage, query_key, selection, uncert_mask=uncert_mask)
-                    if self.use_long_term:
-                        affinity, usage = do_softmax(similarity,
-                                                    top_k=self.top_k,
-                                                    inplace=True,
-                                                    return_usage=True)
-                        self.work_mem.update_bucket_usage(bucket_id, usage)
-                    else:
-                        affinity = do_softmax(similarity, top_k=self.top_k, inplace=True)
+                    try:
+                        similarity = get_similarity(memory_key, shrinkage, query_key, selection, uncert_mask=uncert_mask)
+                        if self.use_long_term:
+                            affinity, usage = do_softmax(similarity,
+                                                        top_k=self.top_k,
+                                                        inplace=True,
+                                                        return_usage=True)
+                            self.work_mem.update_bucket_usage(bucket_id, usage)
+                        else:
+                            affinity = do_softmax(similarity, top_k=self.top_k, inplace=True)
+                    except torch.OutOfMemoryError:
+                        # the estimate was optimistic: fall back to the chunked readout
+                        if self.use_long_term:
+                            raise
+                        similarity = affinity = None
+                        chunk_queries = True
 
             if self.chunk_size < 1:
                 object_chunks = [bucket]

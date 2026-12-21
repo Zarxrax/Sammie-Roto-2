@@ -234,8 +234,8 @@ class MatAnyManager(MattingManager):
                 return False  # user cancelled or download failed
 
         matanyone = get_matanyone_model(checkpoint, device=device)
-        # Above 1080p, run the mask decoder (most of the VRAM) in strips so higher
-        # matting resolutions fit in VRAM. Up to 1080p nothing changes.
+        # If the mask decoder (most of the VRAM at high resolution) runs out of VRAM,
+        # continue in strips instead of failing. When it fits, nothing changes.
         from sammie.tiled_decoder import enable_tiled_decoder
         if not enable_tiled_decoder(matanyone):
             print(f"{matting_model}: strip-tiled decoder not supported, using the standard decoder")
