@@ -54,6 +54,14 @@ class VideoInferencePipeline:
         # --- Apply attention optimizations ---
         self._apply_attention_optimization(attention_mode)
 
+        # --- Feed-forward chunking ---
+        # The UNet feed-forward layers are its VRAM peak. Running them one frame at a
+        # time (spatial blocks) or one time step at a time (temporal blocks, where
+        # diffusers fixes dim=1) lowers that peak a lot at no measurable speed cost.
+        for module in self.unet.modules():
+            if hasattr(module, "set_chunk_feed_forward"):
+                module.set_chunk_feed_forward(chunk_size=1, dim=0)
+
         # --- Apply VAE memory optimizations ---
         if enable_vae_slicing:
             try:
