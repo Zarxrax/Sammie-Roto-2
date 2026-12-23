@@ -47,6 +47,7 @@ class MattingManager(core.CallbackMixin):
     def unload_matting_model(self):
         """Unload the matting model and clear cache"""
         self.processor = None
+        self._network = None  # MatAnyone network kept for fresh processors
         gc.collect()
         core.DeviceManager.clear_cache()
         print("Unloaded Matting model")
@@ -208,7 +209,6 @@ class MatAnyManager(MattingManager):
 
     def load_matting_model(self, load_to_cpu=False, parent_window=None):
         """Load the MatAnyone model and return processor"""
-        from matanyone.inference.inference_core import InferenceCore
         from matanyone.utils.get_default_model import get_matanyone_model
 
         device = self._prepare_device(load_to_cpu)
@@ -234,8 +234,14 @@ class MatAnyManager(MattingManager):
         print(f"Loaded {matting_model} model to {device} with max size {max_size} and combined={combined}")
 
         # Initialize inference processor
-        self.processor = InferenceCore(matanyone, cfg=matanyone.cfg, device=device)
+        self._network, self._device = matanyone, device
+        self.processor = self._new_processor()
         return self.processor
+
+    def _new_processor(self):
+        """A MatAnyone processor with empty memory."""
+        from matanyone.inference.inference_core import InferenceCore
+        return InferenceCore(self._network, cfg=self._network.cfg, device=self._device)
 
     @torch.inference_mode()
     def run_matting(self, points_list, parent_window, combined=False):
@@ -405,6 +411,10 @@ class MatAnyManager(MattingManager):
             bool: True if successful, False if cancelled or failed
         """
         first_keyframe = keyframes[0]
+
+        # Start every object with empty memory. Otherwise the previous object's frames
+        # stay in MatAnyone's memory under the same label and pull this matte towards it.
+        self.processor = self._new_processor()
 
         # Load and validate the first keyframe mask
         mask, original_size = self._load_mask_for_matting(object_id, first_keyframe, device,
