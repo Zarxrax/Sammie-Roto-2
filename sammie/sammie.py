@@ -1062,6 +1062,16 @@ def remove_backup_mattes():
 # Video / image I/O
 # .........................................................................................
 
+def source_bit_depth(stream):
+    """Bits per channel of a video stream's decoded pixel format (8 if unknown)."""
+    try:
+        fmt = stream.codec_context.format
+        bits = max(c.bits for c in fmt.components) if fmt is not None else 8
+    except Exception:
+        bits = 8
+    return min(max(int(bits), 8), 16)
+
+
 def load_video(video_file, parent_window):
     """Load video and save frames as images using multi-threaded writers"""
     if os.path.exists(core.temp_dir):
@@ -1096,6 +1106,11 @@ def load_video(video_file, parent_window):
     settings_mgr = get_settings_manager()
     frame_format = settings_mgr.get_app_setting("frame_format", "png")
 
+    # Frames are stored at 8 bits (what the models use). For sources with more than
+    # 8 bits, decode to 16-bit RGB first and round: converting 10/12-bit YUV straight
+    # to rgb24 is noticeably less accurate.
+    high_bit_source = source_bit_depth(stream) > 8
+
     # --- Threaded frame writing setup ---
     save_q = queue.Queue(maxsize=100)
     num_workers = max(2, multiprocessing.cpu_count() // 2)
@@ -1126,12 +1141,14 @@ def load_video(video_file, parent_window):
     with tqdm(total=total_frames or None) as progress:
         for frame in container.decode(stream):
             frame_rgb = frame.reformat(
-                format="rgb24",
+                format="rgb48le" if high_bit_source else "rgb24",
                 src_colorspace=src_cs,
                 dst_colorspace=1,   # always output BT.709
                 src_color_range=src_range,
                 dst_color_range=2,  # always output full range for PNG
             ).to_ndarray()
+            if high_bit_source:
+                frame_rgb = core.rgb16_to_rgb8(frame_rgb)
 
             # cv2.imwrite expects BGR
             frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)

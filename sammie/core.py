@@ -325,6 +325,11 @@ def get_frame_extension():
     return frame_format
 
 
+def rgb16_to_rgb8(rgb16):
+    """Round a full-range uint16 image to uint8 (0-65535 -> 0-255)."""
+    return cv2.convertScaleAbs(rgb16, alpha=1 / 257)
+
+
 def load_base_frame(frame_number):
     """Load the base frame image from disk"""
     extension = get_frame_extension()
