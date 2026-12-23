@@ -685,6 +685,10 @@ class VideoMaMaManager(MattingManager):
     """
 
     BACKEND = "videomama"
+    
+    def __init__(self):
+        super().__init__()
+        self.pipeline = None
 
     def unload_matting_model(self):
         """Unload the VideoMaMa pipeline and free VRAM"""
