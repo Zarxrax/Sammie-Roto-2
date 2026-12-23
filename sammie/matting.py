@@ -4,6 +4,7 @@ import os
 import numpy as np
 import torch
 import gc
+from concurrent.futures import ThreadPoolExecutor
 from tqdm import tqdm
 from PySide6.QtWidgets import QProgressDialog, QApplication
 from PySide6.QtCore import Qt
@@ -237,6 +238,49 @@ class MatAnyManager(MattingManager):
         self._network, self._device = matanyone, device
         self.processor = self._new_processor()
         return self.processor
+
+    def _read_frame(self, frame_path):
+        """Frame as RGB uint8, resized for the model."""
+        img = cv2.imread(frame_path)
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        return self._resize_image(img)
+
+    _to_unit_lut = {}
+
+    @classmethod
+    def _frame_to_tensor(cls, img, device):
+        """
+        uint8 HWC -> float32 CHW in 0..1, converted on the device instead of the CPU.
+        A lookup table gives exactly the values of the CPU division (GPU division by
+        255 may round differently), so results do not change.
+        """
+        lut = cls._to_unit_lut.get(device)
+        if lut is None:
+            lut = cls._to_unit_lut[device] = torch.tensor(np.arange(256) / 255., dtype=torch.float32, device=device)
+        return lut[torch.from_numpy(img).to(device).int()].permute(2, 0, 1)
+
+    def _frames_in_order(self, images, frame_numbers, start_frame_offset, pbar):
+        """
+        Yield (frame_number, resized RGB frame) for the frame numbers in order, reading
+        the next frame in a background thread while the current one is on the GPU.
+        Frame numbers outside `images` are skipped with a warning.
+        """
+        items = []
+        for frame_number in frame_numbers:
+            array_idx = frame_number - start_frame_offset
+            if 0 <= array_idx < len(images):
+                items.append((frame_number, images[array_idx]))
+            else:
+                pbar.write(f"Warning: Frame {frame_number} out of range for images array")
+        if not items:
+            return
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self._read_frame, items[0][1])
+            for i, (frame_number, _) in enumerate(items):
+                img = pending.result()
+                if i + 1 < len(items):
+                    pending = pool.submit(self._read_frame, items[i + 1][1])
+                yield frame_number, img
 
     def _new_processor(self):
         """A MatAnyone processor with empty memory."""
@@ -472,15 +516,11 @@ class MatAnyManager(MattingManager):
     def _process_single_frame(self, frame_path, mask, object_id, original_size, device, frame_number=0, pbar=None):
         """Process a single frame for matting"""
         try:
-            img = cv2.imread(frame_path)
-            img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-            img = self._resize_image(img)
-            img = torch.tensor(img / 255., dtype=torch.float32, device=device).permute(2, 0, 1)
+            img = self._frame_to_tensor(self._read_frame(frame_path), device)
 
             output_prob = self.processor.step(img, mask, objects=[1])
             for i in range(10):  # Warmup iterations
                 output_prob = self.processor.step(img, first_frame_pred=True)
-                core.DeviceManager.clear_cache()
 
             mat = self.processor.output_prob_to_mask(output_prob)
             mat = mat.detach().cpu().numpy()
@@ -529,31 +569,21 @@ class MatAnyManager(MattingManager):
         settings_mgr = get_settings_manager()
         display_update_frequency = settings_mgr.get_app_setting("display_update_frequency", 5)
 
+        frames = self._frames_in_order(images, range(start_frame, end_frame), start_frame_offset, pbar)
         try:
             last_frame_number = None
-            for frame_number in range(start_frame, end_frame):
+            for frame_number, img in frames:
                 if progress_dialog.wasCanceled():
                     self._force_display_update(parent_window, last_frame_number)
                     return False
 
-                # Map absolute frame number to array index
-                array_idx = frame_number - start_frame_offset
-                if array_idx < 0 or array_idx >= len(images):
-                    pbar.write(f"Warning: Frame {frame_number} out of range for images array")
-                    continue
-
-                frame_path = images[array_idx]
-                img = cv2.imread(frame_path)
-                img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                img = self._resize_image(img)
-                img = torch.tensor(img / 255., dtype=torch.float32, device=device).permute(2, 0, 1)
+                img = self._frame_to_tensor(img, device)
 
                 if frame_number == start_frame:
                     # First frame - initialize with mask
                     output_prob = self.processor.step(img, mask, objects=[1])
                     for i in range(10):  # Warmup iterations
                         output_prob = self.processor.step(img, first_frame_pred=True)
-                        core.DeviceManager.clear_cache()
                 else:
                     # Subsequent frames - propagate
                     output_prob = self.processor.step(img)
@@ -596,6 +626,8 @@ class MatAnyManager(MattingManager):
             if isinstance(e, OSError):
                 raise
             return False
+        finally:
+            frames.close()
 
     def _process_backward(self, images, mask, object_id, start_frame, original_size, device, progress_dialog,
                           operations_completed, total_operations, parent_window, pbar=None, start_frame_offset=0):
@@ -605,31 +637,21 @@ class MatAnyManager(MattingManager):
         settings_mgr = get_settings_manager()
         display_update_frequency = settings_mgr.get_app_setting("display_update_frequency", 5)
 
+        frames = self._frames_in_order(images, range(start_frame, start_frame_offset - 1, -1), start_frame_offset, pbar)
         try:
             last_frame_number = None
-            for frame_number in range(start_frame, start_frame_offset - 1, -1):
+            for frame_number, img in frames:
                 if progress_dialog.wasCanceled():
                     self._force_display_update(parent_window, last_frame_number)
                     return False
 
-                # Map absolute frame number to array index
-                array_idx = frame_number - start_frame_offset
-                if array_idx < 0 or array_idx >= len(images):
-                    pbar.write(f"Warning: Frame {frame_number} out of range for images array")
-                    continue
-
-                frame_path = images[array_idx]
-                img = cv2.imread(frame_path)
-                img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                img = self._resize_image(img)
-                img = torch.tensor(img / 255., dtype=torch.float32, device=device).permute(2, 0, 1)
+                img = self._frame_to_tensor(img, device)
 
                 if frame_number == start_frame:
                     # First frame - initialize with mask
                     output_prob = self.processor.step(img, mask, objects=[1])
                     for i in range(10):  # Warmup iterations
                         output_prob = self.processor.step(img, first_frame_pred=True)
-                        core.DeviceManager.clear_cache()
                 else:
                     # Subsequent frames - propagate
                     output_prob = self.processor.step(img)
@@ -672,6 +694,8 @@ class MatAnyManager(MattingManager):
             if isinstance(e, OSError):
                 raise
             return False
+        finally:
+            frames.close()
 
 
 # ---------------------------------------------------------------------------
