@@ -1406,7 +1406,7 @@ def load_image_sequence(image_path, parent_window):
 
         source_ext = os.path.splitext(source_path)[1].lower()
         if source_ext in ['.png', '.jpg', '.jpeg']:
-            output_ext = source_ext.lstrip('.')
+            output_ext = 'jpg' if source_ext == '.jpeg' else source_ext.lstrip('.')
             frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{output_ext}")
             shutil.copy(source_path, frame_filename)
         else:
