@@ -596,7 +596,8 @@ def load_removal_frame(frame_number):
     Load the object removal frame image from disk.
     If the frame does not exist, load the base frame instead.
     """
-    frame_filename = os.path.join(core.removal_dir, f"{frame_number:05d}.png")
+    # Removal results are written with the session's frame extension (see removal.py)
+    frame_filename = os.path.join(core.removal_dir, f"{frame_number:05d}.{core.get_frame_extension()}")
     if os.path.exists(frame_filename):
         image = cv2.imread(frame_filename)
         return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
