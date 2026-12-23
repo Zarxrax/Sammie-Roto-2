@@ -2447,6 +2447,12 @@ class MainWindow(QMainWindow):
 
     def run_object_removal(self):
         """Run object removal process"""
+        if not self.point_manager.points:
+            print("Points must be added on the Segmentation tab before object removal")
+            show_message_dialog(self, title="Object Removal",
+                                message="Add points on the Segmentation tab to select the objects to remove first.",
+                                type="info")
+            return
 
         # Don't allow minimax-remover on CPU
         if core.DeviceManager.get_device().type == 'cpu' and self.removal_tab.method_combo.currentText() == 'MiniMax-Remover':

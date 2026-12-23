@@ -137,8 +137,12 @@ class RemovalManager(core.CallbackMixin):
         print(f"Loading MiniMax-Remover model to {device} with resolution {resized_w}x{resized_h}...")
         QApplication.processEvents()
 
-        # Load model
-        self.load_minimax_model(parent_window=parent_window)
+        # Load model (close the application-modal dialog if loading raises)
+        try:
+            self.load_minimax_model(parent_window=parent_window)
+        except Exception:
+            progress_dialog.close()
+            raise
         if self.pipe is None:
             print("Error loading MiniMax-Remover model")
             progress_dialog.close()
@@ -153,8 +157,12 @@ class RemovalManager(core.CallbackMixin):
         # Load and prepare data
         print("Loading frames and masks...")
         QApplication.processEvents()
-        frames, masks = self._load_all_frames_and_masks(points, inpaint_grow=inpaint_grow,
-                                                        start_frame=start_frame, end_frame=end_frame)
+        try:
+            frames, masks = self._load_all_frames_and_masks(points, inpaint_grow=inpaint_grow,
+                                                            start_frame=start_frame, end_frame=end_frame)
+        except Exception:
+            progress_dialog.close()
+            raise
 
         # Pad frames
         pad_frames = (4 - (frames_to_process % 4)) % 4 + 1
