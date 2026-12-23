@@ -17,17 +17,12 @@ def preprocess_image(input_mask, device):
     mask_tensor = torch.from_numpy(np.transpose(mask_normalized, (2, 0, 1))).unsqueeze(0).to(device)
     return mask_tensor
 
-# Postprocess and save the output image
+# Postprocess the output tensor into an HWC uint8 image
 def postprocess(output_tensor):
-    # Remove the batch dimension and convert to NumPy
-    output_array = output_tensor.squeeze(0).cpu().numpy()
-    # Clamp values to [0, 1] and scale to [0, 255]
-    output_array = np.clip(output_array, 0, 1) * 255
-    # Convert to uint8 format
-    output_array = output_array.astype(np.uint8)
-    # Rearrange dimensions from CHW to HWC for image representation
-    output_array = np.transpose(output_array, (1, 2, 0))
-    return output_array
+    # Clamp to [0, 1], scale and truncate to uint8 on the device, then copy the
+    # 1-byte result to the CPU (same values as doing it in NumPy, a quarter of the transfer)
+    output = (output_tensor.squeeze(0).clamp(0, 1) * 255).to(torch.uint8)
+    return output.permute(1, 2, 0).contiguous().cpu().numpy()
 
 # Process a single image
 def run_smoothing_model(input_mask, model, device):
