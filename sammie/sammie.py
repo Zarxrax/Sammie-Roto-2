@@ -1078,7 +1078,15 @@ def load_video(video_file, parent_window):
     progress_dialog.setAutoClose(True)
     progress_dialog.show()
 
-    container = av.open(video_file)
+    try:
+        container = av.open(video_file)
+    except Exception:
+        progress_dialog.close()
+        raise
+    if not container.streams.video:
+        container.close()
+        progress_dialog.close()
+        raise ValueError(f"No video stream found in {os.path.basename(video_file)}")
     stream = container.streams.video[0]
 
     # Enable threading in the decoder itself for faster demuxing
@@ -1086,7 +1094,12 @@ def load_video(video_file, parent_window):
 
     core.VideoInfo.width = stream.width
     core.VideoInfo.height = stream.height
-    core.VideoInfo.fps = float(stream.average_rate)
+    rate = stream.average_rate or stream.guessed_rate or stream.base_rate
+    if rate:
+        core.VideoInfo.fps = float(rate)
+    else:
+        core.VideoInfo.fps = 24.0
+        print("Warning: the video does not report a frame rate, using 24 fps")
     # frames may be None for some containers (e.g. MKV), fall back to counting
     core.VideoInfo.total_frames = stream.frames or 0
     total_frames = core.VideoInfo.total_frames
@@ -1123,34 +1136,40 @@ def load_video(video_file, parent_window):
         writers.append(t)
 
     cancelled = False
+    decode_error = None
 
-    with tqdm(total=total_frames or None) as progress:
-        for frame in container.decode(stream):
-            frame_rgb = frame.reformat(
-                format="rgb24",
-                src_colorspace=src_cs,
-                dst_colorspace=1,   # always output BT.709
-                src_color_range=src_range,
-                dst_color_range=2,  # always output full range for PNG
-            ).to_ndarray()
+    try:
+        with tqdm(total=total_frames or None) as progress:
+            for frame in container.decode(stream):
+                frame_rgb = frame.reformat(
+                    format="rgb24",
+                    src_colorspace=src_cs,
+                    dst_colorspace=1,   # always output BT.709
+                    src_color_range=src_range,
+                    dst_color_range=2,  # always output full range for PNG
+                ).to_ndarray()
 
-            # cv2.imwrite expects BGR
-            frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+                # cv2.imwrite expects BGR
+                frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
 
-            frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{frame_format}")
-            save_q.put((frame_filename, frame_bgr))
-            frame_count += 1
-            progress.update(1)
+                frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{frame_format}")
+                save_q.put((frame_filename, frame_bgr))
+                frame_count += 1
+                progress.update(1)
 
-            if total_frames:
-                progress_dialog.setValue(frame_count * 100 // total_frames)
-            QApplication.processEvents()
+                if total_frames:
+                    progress_dialog.setValue(frame_count * 100 // total_frames)
+                QApplication.processEvents()
 
-            if progress_dialog.wasCanceled() or write_errors:
-                cancelled = True
-                break
-
-    container.close()
+                if progress_dialog.wasCanceled() or write_errors:
+                    cancelled = True
+                    break
+    except Exception as e:
+        # Corrupt data or a failing decoder: shut the writers down below and clean up
+        decode_error = e
+        cancelled = True
+    finally:
+        container.close()
 
     if cancelled:
         # Drain the queue without processing so workers can be shut down cleanly
@@ -1167,6 +1186,8 @@ def load_video(video_file, parent_window):
         if os.path.exists(core.temp_dir):
             shutil.rmtree(core.temp_dir)
         progress_dialog.close()
+        if decode_error is not None:
+            raise decode_error
         if write_errors:
             raise IOError(f"Video import aborted, failed to write frames: {write_errors[0]}")
         print("Operation cancelled by user.")

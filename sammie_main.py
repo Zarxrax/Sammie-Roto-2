@@ -2849,7 +2849,7 @@ class MainWindow(QMainWindow):
             self, 
             "Open File", 
             "", 
-            "*.mp4 *.m4v *.mkv *.mov *.avi *webm *.png *.jpg *.jpeg *.bmp *.tiff *.gif *.webp *.exr"
+            "*.mp4 *.m4v *.mkv *.mov *.avi *.webm *.png *.jpg *.jpeg *.bmp *.tiff *.gif *.webp *.exr"
         )
         
         if file_name:  # Only proceed if a file was selected
@@ -2973,6 +2973,9 @@ class MainWindow(QMainWindow):
             report_io_error(e, self)
         except Exception as e:
             print(f"Error loading file {file_path}: {e}")
+            show_message_dialog(self, title="Could Not Load File",
+                                message=f"{os.path.basename(file_path)} could not be loaded:\n\n{e}",
+                                type="critical")
             return False
 
     def resume_prev_session(self):
