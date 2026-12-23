@@ -601,22 +601,21 @@ def remove_small_dots(mask, dots_value):
     max_dot_area = dots_value ** 2
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
 
-    cleaned_mask = np.zeros_like(mask)
-    for label in range(1, num_labels):  # skip background
-        if stats[label, cv2.CC_STAT_AREA] > max_dot_area:
-            cleaned_mask[labels == label] = 255
-
-    return cleaned_mask
+    # Remap every label to 255 (keep) or 0 (dot) with a lookup table and remove them all at once.
+    lut = np.zeros(num_labels, dtype=mask.dtype)
+    lut[1:] = np.where(stats[1:, cv2.CC_STAT_AREA] > max_dot_area, 255, 0)  # label 0 is background
+    return lut[labels]
 
 
 def grow_shrink(mask, grow_value):
-    kernel = np.ones((abs(grow_value) + 1, abs(grow_value) + 1), np.uint8)
+    if grow_value == 0:
+        return mask
+    radius = abs(grow_value)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
     if grow_value > 0:
         return cv2.dilate(mask, kernel, iterations=1)
-    elif grow_value < 0:
-        return cv2.erode(mask, kernel, iterations=1)
     else:
-        return mask
+        return cv2.erode(mask, kernel, iterations=1)
 
 
 def apply_border_fix(mask, border_size):
