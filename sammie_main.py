@@ -2376,6 +2376,15 @@ class MainWindow(QMainWindow):
         self._update_current_frame_display()
         self.settings_mgr.save_session_settings()
 
+    def _report_processing_error(self, error):
+        """Tell the user why matting / object removal stopped (out of memory or another error)."""
+        print(f"An error occurred: {error}")
+        if "out of memory" in str(error).lower():
+            message = "An out of memory error occurred. Please try again with lower settings."
+        else:
+            message = f"Processing stopped because of an error:\n\n{error}"
+        show_message_dialog(self, title="Error", message=message, type="warning")
+
     def run_matting(self):
         """Run matting process"""
         self.settings_mgr.save_session_settings()
@@ -2410,6 +2419,7 @@ class MainWindow(QMainWindow):
                     self.matany_manager = matting.create_matting_manager()
                 if not self.matany_manager.load_matting_model(parent_window=self): # load matting model
                     print(f"Failed to load { matting_model} model")
+                    show_message_dialog(self, title="Error", message=f"The {matting_model} model could not be loaded. See the console for details.", type="warning")
                     return
                 QApplication.processEvents()
                 progress.close()
@@ -2417,11 +2427,9 @@ class MainWindow(QMainWindow):
             except OSError as e:
                 report_io_error(e, self)
             except Exception as e:
-                if "out of memory" in str(e):
-                    show_message_dialog(self, title="Error", message="An out of memory error occurred. Please try again with lower settings." , type="warning")
-                else: 
-                    print(f"An error occurred: {e}")
+                self._report_processing_error(e)
             finally:
+                progress.close()  # still open if loading the model failed
                 self.update_matting_status()
                 self._update_current_frame_display()
                 progress = QProgressDialog("Loading...", None, 0, 0, self)
@@ -2462,10 +2470,7 @@ class MainWindow(QMainWindow):
             except OSError as e:
                 report_io_error(e, self)
             except Exception as e:
-                if "out of memory" in str(e):
-                    show_message_dialog(self, title="Error", message="An out of memory error occurred. Please try again with lower settings." , type="warning")
-                else: 
-                    print(f"An error occurred: {e}")
+                self._report_processing_error(e)
             finally:
                 progress = QProgressDialog("Loading...", None, 0, 0, self)
                 progress.setWindowTitle("Please Wait")
@@ -2485,10 +2490,7 @@ class MainWindow(QMainWindow):
             except OSError as e:
                 report_io_error(e, self)
             except Exception as e:
-                if "out of memory" in str(e).lower():
-                    show_message_dialog(self, title="Error", message="An out of memory error occurred. Please try again with lower settings." , type="warning")
-                else:
-                    print(f"An error occurred: {e}")
+                self._report_processing_error(e)
             finally:
                 progress = QProgressDialog("Loading...", None, 0, 0, self)
                 progress.setWindowTitle("Please Wait")
