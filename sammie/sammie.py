@@ -949,24 +949,23 @@ def draw_masks(image, processed_masks):
     if not processed_masks:
         return image
 
-    combined_colored_mask = np.zeros_like(image, dtype=np.uint8)
-    mask_binary = np.zeros(image.shape[:2], dtype=bool)
+    # One label per pixel (later objects win, as before), coloured through per-channel
+    # lookup tables. Much faster than boolean-indexing the frame once per object.
+    label = np.zeros(image.shape[:2], dtype=np.uint8)
+    luts = np.zeros((3, 256), dtype=np.uint8)
+    for index, (object_id, mask) in enumerate(processed_masks.items(), 1):
+        label[mask > 0] = index
+        luts[:, index] = core.PALETTE[object_id % len(core.PALETTE)]
 
-    for object_id, mask in processed_masks.items():
-        color = np.array(core.PALETTE[object_id % len(core.PALETTE)], dtype=np.uint8)
-        mask_bin = mask > 0
-        mask_binary |= mask_bin
-        combined_colored_mask[mask_bin] = color
-
-    if np.any(mask_binary):
-        overlay = image.copy()
-        overlay[mask_binary] = cv2.addWeighted(
-            image[mask_binary], 0.5,
-            combined_colored_mask[mask_binary], 0.5, 0
-        )
-        return overlay
-    else:
+    union = (label > 0).view(np.uint8)
+    if not union.any():
         return image
+
+    colored = cv2.merge([cv2.LUT(label, luts[channel]) for channel in range(3)])
+    blended = cv2.addWeighted(image, 0.5, colored, 0.5, 0)
+    overlay = image.copy()
+    cv2.copyTo(blended, union, overlay)
+    return overlay
     
 
 def draw_removal_overlay(image, mask):
