@@ -1225,14 +1225,18 @@ def detect_image_sequence(image_path):
                 separator = pattern.split('(\\d+)')[0][-1]
                 glob_pattern = f"{base_name}{separator}*{ext}"
 
-            search_path = os.path.join(directory, glob_pattern)
+            # Escape the literal parts so folders or names with [ ] * ? still match
+            glob_pattern = glob_pattern.replace(base_name, glob.escape(base_name), 1)
+            search_path = os.path.join(glob.escape(directory), glob_pattern)
             potential_files = glob.glob(search_path)
 
             sequence_files = []
             for file_path in potential_files:
                 file_name = os.path.basename(file_path)
                 file_base = os.path.splitext(file_name)[0]
-                if re.match(pattern, file_base):
+                file_match = re.match(pattern, file_base)
+                # Same prefix only: "shot_0001" must not pull in "shot_v2_0001"
+                if file_match and file_match.group(1) == base_name:
                     sequence_files.append(file_path)
 
             def natural_sort_key(path):
@@ -1398,11 +1402,23 @@ def load_image_sequence(image_path, parent_window):
     core.VideoInfo.fps = 24.0
     core.VideoInfo.total_frames = len(files_to_load)
 
+    def abort(message):
+        if os.path.exists(core.temp_dir):
+            shutil.rmtree(core.temp_dir)
+        progress_dialog.close()
+        show_message_dialog(parent_window, title="Error", message=message, type="critical")
+        return 0
+
     for frame_count, source_path in enumerate(files_to_load):
         image = read_image(source_path)
+        # Every frame number must exist and share one size: the models and the
+        # exporters index frames 0..N-1 and assume a fixed frame size.
         if image is None:
-            print(f"Warning: Could not load {source_path}, skipping...")
-            continue
+            return abort(f"Could not load image: {source_path}")
+        if image.shape[:2] != first_image.shape[:2]:
+            return abort(
+                f"Image size differs from the first image of the sequence: {source_path} "
+                f"({image.shape[1]}x{image.shape[0]} instead of {first_image.shape[1]}x{first_image.shape[0]})")
 
         source_ext = os.path.splitext(source_path)[1].lower()
         if source_ext in ['.png', '.jpg', '.jpeg']:
@@ -1410,7 +1426,9 @@ def load_image_sequence(image_path, parent_window):
             frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{output_ext}")
             shutil.copy(source_path, frame_filename)
         else:
-            frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{app_frame_format}")
+            output_ext = source_ext.lstrip('.') if source_ext in ['.png', '.jpg', '.jpeg'] else app_frame_format
+            output_ext = 'jpg' if output_ext == 'jpeg' else output_ext
+            frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{output_ext}")
             core.imwrite(frame_filename, image)
 
         progress_dialog.setValue((frame_count + 1) * 100 // len(files_to_load))
