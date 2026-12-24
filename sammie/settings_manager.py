@@ -1,6 +1,7 @@
 # sammie/settings_manager.py
 import json
 import os
+import time
 import shutil
 from typing import Dict, Any, Optional
 from dataclasses import dataclass, asdict, field
@@ -149,6 +150,37 @@ class SessionSettings:
     modified_timestamp: str = ""
 
 
+def _write_json_atomic(path: str, data: Any) -> None:
+    """
+    Write JSON to a temporary file next to `path`, then swap it in. A crash, a full
+    disk or an unserializable value then leaves the previous file intact instead of
+    a truncated one (which would lose every point of the session on next start).
+    """
+    text = json.dumps(data, indent=2)  # fails before any file is touched
+    path = os.path.realpath(path)  # write through a symlink instead of replacing it
+    tmp_path = f"{path}.tmp"
+    try:
+        with open(tmp_path, 'w') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, path)
+                return
+            except PermissionError:
+                # Windows: an antivirus or the search indexer may hold the file
+                # open for a moment, which makes the swap fail. Try again shortly.
+                time.sleep(0.05 * (attempt + 1))
+        # Still locked: write in place as before rather than not saving at all
+        print(f"Could not replace {path} atomically, writing it in place")
+        with open(path, 'w') as f:
+            f.write(text)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
 class SettingsManager:
     """Centralized settings management for the application"""
     
@@ -197,8 +229,7 @@ class SettingsManager:
     def save_app_settings(self) -> bool:
         """Save application settings to file"""
         try:
-            with open(self.app_settings_file, 'w') as f:
-                json.dump(asdict(self.app_settings), f, indent=2)
+            _write_json_atomic(self.app_settings_file, asdict(self.app_settings))
             # print("Application settings saved - internal")
             return True
         except Exception as e:
@@ -242,8 +273,7 @@ class SettingsManager:
             from datetime import datetime
             self.session_settings.modified_timestamp = datetime.now().isoformat()
             
-            with open(self.session_settings_file, 'w') as f:
-                json.dump(asdict(self.session_settings), f, indent=2)
+            _write_json_atomic(self.session_settings_file, asdict(self.session_settings))
             return True
         except Exception as e:
             print(f"Error saving session settings: {e}")
@@ -306,8 +336,7 @@ class SettingsManager:
         """Save points to session directory"""
         try:
             os.makedirs(self.temp_dir, exist_ok=True)
-            with open(self.points_file, 'w') as f:
-                json.dump(points_list, f, indent=2)
+            _write_json_atomic(self.points_file, points_list)
             return True
         except Exception as e:
             print(f"Error saving points: {e}")
