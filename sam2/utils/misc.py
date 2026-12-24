@@ -8,9 +8,9 @@ import os
 import warnings
 from threading import Thread
 
+import cv2
 from torchvision import transforms
 import torch
-from PIL import Image
 from tqdm import tqdm
 
 
@@ -90,9 +90,13 @@ def mask_to_box(masks: torch.Tensor):
 
 
 def _load_img_as_tensor(img_path, image_size):
-    img_pil = Image.open(img_path).convert("RGB")
+    # Read with OpenCV like the rest of the app, so EXIF orientation is applied the same way
+    img_bgr = cv2.imread(img_path, cv2.IMREAD_COLOR)
+    if img_bgr is None:
+        raise RuntimeError(f"Could not read image: {img_path}")
+    video_height, video_width = img_bgr.shape[:2]
 
-    img = transforms.PILToTensor()(img_pil)
+    img = torch.from_numpy(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)).permute(2, 0, 1)
     img = transforms.functional.resize(
         img,
         (image_size, image_size),
@@ -104,7 +108,6 @@ def _load_img_as_tensor(img_path, image_size):
     else:
         raise RuntimeError(f"Unknown image dtype: {img.dtype}")
 
-    video_width, video_height = img_pil.size
     return img, video_height, video_width
 
 class AsyncVideoFrameLoader:
