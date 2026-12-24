@@ -73,6 +73,7 @@ class SamManager(core.CallbackMixin):
 
     def unload_segmentation_model(self):
         """Unload the SAM model and clear cache"""
+        self.close_frame_loader()
         self.predictor = None
         self.inference_state = None
         core.DeviceManager.clear_cache()
@@ -97,7 +98,15 @@ class SamManager(core.CallbackMixin):
         if self.predictor is not None:
             self.predictor.to(device)
 
+    def close_frame_loader(self):
+        """Stop background frame reads. Call before frame files are replaced."""
+        if self.inference_state is not None:
+            close = getattr(self.inference_state["images"], "close", None)
+            if close is not None:
+                close()
+
     def initialize_predictor(self):
+        self.close_frame_loader()
         self.inference_state = self.predictor.init_state(
             video_path=core.frames_dir, async_loading_frames=True, offload_video_to_cpu=True
         )

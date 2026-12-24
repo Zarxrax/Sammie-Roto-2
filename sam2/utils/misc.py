@@ -6,7 +6,7 @@
 
 import os
 import warnings
-from threading import Thread
+from concurrent.futures import ThreadPoolExecutor
 
 from torchvision import transforms
 import torch
@@ -109,7 +109,12 @@ def _load_img_as_tensor(img_path, image_size):
 
 class AsyncVideoFrameLoader:
     """
-    A list of video frames to be load asynchronously without blocking session start.
+    A list-like view of video frames that loads them on demand, and prepares the
+    next one on a background thread while the model works on the current one.
+
+    Only that one frame is held in memory (in system RAM), so memory use does not
+    grow with the length of the video. The direction of the look-ahead follows
+    the order of the requests, so it works for reverse tracking too.
     """
 
     def __init__(
@@ -126,53 +131,68 @@ class AsyncVideoFrameLoader:
         self.offload_video_to_cpu = offload_video_to_cpu
         self.img_mean = img_mean
         self.img_std = img_std
-        # items in `self.images` will be loaded asynchronously
-        self.images = [None] * len(img_paths)
-        # catch and raise any exceptions in the async loading thread
-        self.exception = None
-        # video_height and video_width be filled when loading the first image
-        self.video_height = None
-        self.video_width = None
         self.compute_device = compute_device
+        self._last_index = 0
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="frame-prefetch"
+        )
 
-        # load the first frame to fill video_height and video_width and also
-        # to cache it (since it's most likely where the user will click)
-        self.__getitem__(0)
+        # load the first frame to fill video_height and video_width, and keep it
+        # queued since it is the first one that gets requested
+        first = self._executor.submit(self._load, 0)
+        self._queued = (0, first)  # (frame index, Future)
+        _, self.video_height, self.video_width = first.result()
 
-        # load the rest of frames asynchronously without blocking the session start
-        def _load_frames():
-            try:
-                for n in tqdm(range(len(self.images)), desc="frame loading"):
-                    self.__getitem__(n)
-            except Exception as e:
-                self.exception = e
-
-        #self.thread = Thread(target=_load_frames, daemon=True)
-        #self.thread.start()
-
-    def __getitem__(self, index):
-        if self.exception is not None:
-            raise RuntimeError("Failure in frame loading thread") from self.exception
-
-        img = self.images[index]
-        if img is not None:
-            return img
-
+    def _load(self, index):
+        """Read, resize and normalize one frame on the CPU (runs on either thread)."""
         img, video_height, video_width = _load_img_as_tensor(
             self.img_paths[index], self.image_size
         )
-        self.video_height = video_height
-        self.video_width = video_width
         # normalize by mean and std
         img -= self.img_mean
         img /= self.img_std
+        return img, video_height, video_width
+
+    def __getitem__(self, index):
+        queued_index, queued = self._queued
+        step = -1 if index < self._last_index else 1
+        self._last_index = index
+
+        # queue the frame that is likely to be requested next
+        next_index = index + step
+        if next_index != queued_index:
+            if queued is not None and queued_index != index:
+                queued.cancel()
+            in_range = 0 <= next_index < len(self)
+            future = self._executor.submit(self._load, next_index) if in_range else None
+            self._queued = (next_index, future)
+
+        # cancel() only succeeds if the worker has not started on this frame, in
+        # which case it is quicker to load it here than to wait for the queue
+        if queued is None or queued_index != index or queued.cancel():
+            img, _, _ = self._load(index)
+        else:
+            img, _, _ = queued.result()
+
         if not self.offload_video_to_cpu:
             img = img.to(self.compute_device, non_blocking=True)
-        #self.images[index] = img
         return img
 
     def __len__(self):
-        return len(self.images)
+        return len(self.img_paths)
+
+    def close(self):
+        """
+        Drop the prefetched frame and wait until no frame file is being read.
+        Prefetching resumes with the next request.
+        """
+        _, queued = self._queued
+        if queued is not None:
+            queued.cancel()
+        self._queued = (None, None)
+        # there is a single worker, so once this empty job has run, any read that
+        # was already in progress has finished
+        self._executor.submit(int).result()
 
 
 def load_video_frames(

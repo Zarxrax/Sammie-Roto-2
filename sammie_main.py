@@ -2922,6 +2922,7 @@ class MainWindow(QMainWindow):
         file_ext = os.path.splitext(file_path)[1].lower()
         
         try:
+            self.sam_manager.close_frame_loader()
             if file_ext in ['.png', '.jpg', '.jpeg', '.bmp', '.tiff', '.gif', '.webp', '.exr']:
                 framecount = sammie.load_image_sequence(file_path, parent_window=self)
             else:
@@ -3068,6 +3069,7 @@ class MainWindow(QMainWindow):
         """Load project from file"""
         file_name, _ = QFileDialog.getOpenFileName(self, "Load Project", "", "Sammie Files (*.sammie)")
         if file_name:
+            self.sam_manager.close_frame_loader()
             success = sammie.load_project(file_name, parent_window=self)
             if success: 
                 print(f"Loaded project from {file_name}")
