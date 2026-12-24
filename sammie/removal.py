@@ -502,11 +502,8 @@ class RemovalManager(core.CallbackMixin):
         print(f"Processing removal from frame {start_frame} to {end_frame} ({frames_to_process} frames)")
 
         # Get settings
-        grow = settings_mgr.get_session_setting("grow", 0)  # segmentation grow
         inpaint_grow = settings_mgr.get_session_setting("inpaint_grow", 0)  # object removal grow
-        inpaint_grow = inpaint_grow + grow
 
-        device = core.DeviceManager.get_device()
         extension = core.get_frame_extension()
 
         progress_dialog = QProgressDialog("Loading ProPainterX model...", "Cancel", 0, 0, parent_window)
