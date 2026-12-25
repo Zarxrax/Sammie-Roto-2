@@ -4,7 +4,6 @@ import os
 import numpy as np
 import shutil
 import re
-import glob
 import zipfile
 import threading
 import queue
@@ -1222,65 +1221,48 @@ def load_video(video_file, parent_window):
 
 def detect_image_sequence(image_path):
     """
-    Detect if an image is part of a sequence based on common naming patterns.
+    Detect if an image is part of a numbered sequence: files in the same folder with the
+    same extension and the same name apart from the frame number at the end.
+    The name may be just the number ("0001.png"), and the number may be unpadded
+    ("shot.8", "shot.10") or outgrow its padding ("shot_999", "shot_1000").
     Returns (is_sequence, sequence_files, base_name) or (False, [], None).
     base_name is the filename prefix with the trailing frame number removed
     """
-    directory = os.path.dirname(image_path)
-    filename = os.path.basename(image_path)
-    name, ext = os.path.splitext(filename)
+    def split_name(filename):
+        name, ext = os.path.splitext(filename)
+        match = re.match(r'^(.*?)([0-9]+)$', name)
+        # normcase: file names are case-insensitive on Windows
+        return (os.path.normcase(match.group(1)), match.group(2), os.path.normcase(ext)) if match else None
 
-    patterns = [
-        r'^(.+?)(\d{4,})$',
-        r'^(.+?)(\d{3})$',
-        r'^(.+?)(\d{2})$',
-        r'^(.+?)_(\d+)$',
-        r'^(.+?)\-(\d+)$',
-        r'^(.+?)\.(\d+)$',
-    ]
+    directory, filename = os.path.split(image_path)
+    selected = split_name(filename)
+    if selected is None:
+        return False, [], None
+    prefix, number, ext = selected
 
-    for pattern in patterns:
-        match = re.match(pattern, name)
-        if match:
-            base_name = match.group(1)
+    candidates = []  # (digits, filename) of every file that only differs in the number
+    for other in os.listdir(directory or "."):
+        parts = split_name(other)
+        if parts and parts[0] == prefix and parts[2] == ext:
+            candidates.append((parts[1], other))
 
-            if pattern == r'^(.+?)(\d{4,})$':
-                glob_pattern = f"{base_name}*{ext}"
-            elif pattern == r'^(.+?)(\d{3})$':
-                glob_pattern = f"{base_name}???{ext}"
-            elif pattern == r'^(.+?)(\d{2})$':
-                glob_pattern = f"{base_name}??{ext}"
-            else:
-                separator = pattern.split('(\\d+)')[0][-1]
-                glob_pattern = f"{base_name}{separator}*{ext}"
+    # Find the padding, so "shot_1" and "shot_0001" are not mixed. Only a number with
+    # leading zeros shows it; without any, the numbers are unpadded.
+    def is_padded(digits):
+        return len(digits) > 1 and digits[0] == "0"
 
-            # Escape the literal parts so folders or names with [ ] * ? still match
-            glob_pattern = glob_pattern.replace(base_name, glob.escape(base_name), 1)
-            search_path = os.path.join(glob.escape(directory), glob_pattern)
-            potential_files = glob.glob(search_path)
+    if is_padded(number):
+        padding = len(number)
+    else:
+        padding = max((len(d) for d, _ in candidates if is_padded(d) and len(d) <= len(number)), default=1)
 
-            sequence_files = []
-            for file_path in potential_files:
-                file_name = os.path.basename(file_path)
-                file_base = os.path.splitext(file_name)[0]
-                file_match = re.match(pattern, file_base)
-                # Same prefix only: "shot_0001" must not pull in "shot_v2_0001"
-                if file_match and file_match.group(1) == base_name:
-                    sequence_files.append(file_path)
+    sequence = [(int(d), name) for d, name in candidates
+                if len(d) == padding or (len(d) > padding and d[0] != "0")]
+    if len(sequence) < 2:
+        return False, [], None
 
-            def natural_sort_key(path):
-                base_name = os.path.splitext(os.path.basename(path))[0]
-                match = re.match(pattern, base_name)
-                if match:
-                    return (match.group(1), int(match.group(2)))
-                return (base_name, 0)
-
-            sequence_files.sort(key=natural_sort_key)
-
-            if len(sequence_files) > 1:
-                return True, sequence_files, base_name
-
-    return False, [], None
+    base_name = os.path.splitext(filename)[0][:-len(number)]
+    return True, [os.path.join(directory, name) for _, name in sorted(sequence)], base_name
 
 
 def get_sequence_start_frame(files):
@@ -1339,6 +1321,27 @@ def detect_exr_aces(header):
     return None
 
 
+def fit_exr_to_display_window(img, header):
+    """
+    Place EXR pixels in the display window (the full frame). Files often store only the
+    area that has content (the data window), which can be smaller than the frame and
+    change on every frame, or extend beyond it (overscan). Missing areas become black.
+    """
+    (data_x, data_y), _ = header["dataWindow"]
+    (min_x, min_y), (max_x, max_y) = header["displayWindow"]
+    width, height = int(max_x - min_x + 1), int(max_y - min_y + 1)
+    x, y = int(data_x - min_x), int(data_y - min_y)
+    h, w = img.shape[:2]
+    if (x, y, w, h) == (0, 0, width, height):
+        return img
+
+    frame = np.zeros((height, width, 3), dtype=img.dtype)
+    x1, y1, x2, y2 = max(x, 0), max(y, 0), min(x + w, width), min(y + h, height)
+    if x2 > x1 and y2 > y1:
+        frame[y1:y2, x1:x2] = img[y1 - y:y2 - y, x1 - x:x2 - x]
+    return frame
+
+
 def read_image(path):
     """
     Read an image as 8-bit BGR, like cv2.imread. EXR files are treated as linear
@@ -1351,7 +1354,8 @@ def read_image(path):
     try:
         import OpenEXR
         with OpenEXR.File(path) as f:
-            aces = detect_exr_aces(f.header())
+            header = f.header()
+            aces = detect_exr_aces(header)
             ch = f.channels()
             if "RGB" in ch or "RGBA" in ch:
                 img = np.asarray(ch["RGB" if "RGB" in ch else "RGBA"].pixels, dtype=np.float32)[..., :3]
@@ -1360,6 +1364,7 @@ def read_image(path):
                 key = "Y" if "Y" in ch else next(iter(ch))
                 gray = np.asarray(ch[key].pixels, dtype=np.float32)
                 img = np.stack([gray, gray, gray], axis=-1)
+            img = fit_exr_to_display_window(img, header)
     except Exception as e:
         print(f"Could not read EXR {path}: {e}")
         return None
@@ -1475,7 +1480,10 @@ def load_image_sequence(image_path, parent_window):
     # For an actual multi-file sequence, store a "clean" path (frame number stripped)
     # as video_file_path, so the {input_name} export filename tag doesn't end up
     # with one source frame's number baked into it.
-    clean_base_name = sequence_base_name.rstrip('_-.') if sequence_base_name else sequence_base_name
+    # Files named with just a number ("0001.png") take the name of their folder.
+    clean_base_name = (sequence_base_name or "").rstrip('_-.')
+    if not clean_base_name:
+        clean_base_name = os.path.basename(os.path.dirname(os.path.abspath(files_to_load[0])))
     if len(files_to_load) > 1 and clean_base_name:
         clean_ext = os.path.splitext(files_to_load[0])[1]
         clean_dir = os.path.dirname(files_to_load[0])
