@@ -1447,9 +1447,7 @@ def load_image_sequence(image_path, parent_window):
             frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{output_ext}")
             shutil.copy(source_path, frame_filename)
         else:
-            output_ext = source_ext.lstrip('.') if source_ext in ['.png', '.jpg', '.jpeg'] else app_frame_format
-            output_ext = 'jpg' if output_ext == 'jpeg' else output_ext
-            frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{output_ext}")
+            frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{app_frame_format}")
             core.imwrite(frame_filename, image)
 
         progress_dialog.setValue((frame_count + 1) * 100 // len(files_to_load))
