@@ -38,6 +38,11 @@ class SamManager(core.CallbackMixin):
         self.propagated = False  # whether we have propagated the masks
         self.deduplicated = False  # whether we have deduplicated the masks
 
+    @property
+    def ready(self):
+        """True if a model is loaded and prepared for the current video"""
+        return self.predictor is not None and self.inference_state is not None
+
     def load_segmentation_model(self, model=None, parent_window=None):
         if model is None:
             settings_mgr = get_settings_manager()
@@ -75,6 +80,7 @@ class SamManager(core.CallbackMixin):
         """Unload the SAM model and clear cache"""
         self.close_frame_loader()
         self.predictor = None
+        self.loaded_model_name = None
         self.inference_state = None
         core.DeviceManager.clear_cache()
         print("Unloaded Segmentation model")
@@ -107,6 +113,9 @@ class SamManager(core.CallbackMixin):
 
     def initialize_predictor(self):
         self.close_frame_loader()
+        self.inference_state = None
+        if self.predictor is None:
+            return  # no model, e.g. its download was cancelled; loading one calls this again
         self.inference_state = self.predictor.init_state(
             video_path=core.frames_dir, async_loading_frames=True, offload_video_to_cpu=True
         )
@@ -298,6 +307,10 @@ class SamManager(core.CallbackMixin):
 
     def replay_points(self, points_list):
         """Replay all points incrementally to rebuild masks."""
+        if not self.ready:
+            print("The masks can't be rebuilt because no segmentation model is loaded")
+            self._notify('replay_complete')
+            return
         frame_count = core.VideoInfo.total_frames
         self.predictor.reset_state(self.inference_state)
 
@@ -354,6 +367,16 @@ class SamManager(core.CallbackMixin):
 
         self._notify('replay_complete')
 
+    def replay_points_if_needed(self, points_list):
+        """Replay the points if the predictor doesn't know all of them, which is the case
+        after resuming a session, loading a project or changing the model."""
+        obj_id_to_idx = self.inference_state["obj_id_to_idx"]
+        point_inputs = self.inference_state["point_inputs_per_obj"]
+        for point in points_list:
+            obj_idx = obj_id_to_idx.get(point['object_id'])
+            if obj_idx is None or point['frame'] not in point_inputs[obj_idx]:
+                self.replay_points(points_list)
+                return
 
     def _propagate(self, parent_window, start_frame_idx, max_frame_num_to_track, reverse=False,
                     show_progress=True):
@@ -530,7 +553,8 @@ class SamManager(core.CallbackMixin):
         if os.path.exists(core.mask_dir):
             shutil.rmtree(core.mask_dir)
         os.makedirs(core.mask_dir)
-        self.predictor.reset_state(self.inference_state)
+        if self.ready:
+            self.predictor.reset_state(self.inference_state)
         core.DeviceManager.clear_cache()
         if self.propagated:
             print("Tracking data cleared")
