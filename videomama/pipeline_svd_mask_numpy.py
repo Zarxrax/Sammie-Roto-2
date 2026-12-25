@@ -6,7 +6,7 @@ import torch
 from PySide6.QtWidgets import QApplication
 
 from diffusers.models import AutoencoderKLTemporalDecoder, UNetSpatioTemporalConditionModel
-
+from videomama.rocm_chunked_attention import ROCmChunkedAttnProcessor
 
 class VideoInferencePipeline:
     """
@@ -116,7 +116,11 @@ class VideoInferencePipeline:
             if hasattr(torch.nn.functional, "scaled_dot_product_attention"):
                 try:
                     from diffusers.models.attention_processor import AttnProcessor2_0
-                    self.unet.set_attn_processor(AttnProcessor2_0())
+                    if torch.version.hip and self.device.type == "cuda":
+                        # Some AMD GPUs have no memory-efficient SDPA of their own
+                        self.unet.set_attn_processor(ROCmChunkedAttnProcessor())
+                    else:
+                        self.unet.set_attn_processor(AttnProcessor2_0())
                     #print("--- Attention optimization: PyTorch SDPA ENABLED ---")
                     return
                 except Exception as e:
