@@ -96,6 +96,9 @@ class SAM2VideoPredictor(SAM2Base):
         inference_state["frames_tracked_per_obj"] = {}
         # Warm up the visual backbone and cache the image feature on frame 0
         self._get_image_feature(inference_state, frame_idx=0, batch_size=1)
+        # Also warm up the prompt encoder and mask decoder
+        feats = inference_state["cached_features"][0][1]["backbone_fpn"]
+        self._forward_sam_heads(feats[-1], high_res_features=feats[:-1])
         return inference_state
 
     @classmethod
