@@ -2852,17 +2852,23 @@ class MainWindow(QMainWindow):
             "*.mp4 *.m4v *.mkv *.mov *.avi *.webm *.png *.jpg *.jpeg *.bmp *.tiff *.gif *.webp *.exr"
         )
         
-        if file_name:  # Only proceed if a file was selected
-            success = self.load_file(file_name)
-            if not success:
+        if file_name and self._confirm_discard_session():
+            if not self.load_file(file_name):
                 print("Failed to load file or loading was cancelled.")
-                # Reset UI to empty state on failure
-                self.frame_slider.blockSignals(True)
-                self.frame_slider.setRange(0, 0)
-                self.frame_slider.setValue(0)
-                self.frame_slider.blockSignals(False)
-                self.viewer.clear_image()
-    
+
+    def _confirm_discard_session(self):
+        """Ask before loading a new file if there are points or masks that would be lost"""
+        if not (self.point_manager.points or self.sam_manager.propagated or self.matany_manager.propagated):
+            return True
+        reply = QMessageBox.question(
+            self,
+            "Load New File",
+            "Loading a new file will discard your current points and masks.\n\nContinue?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        return reply == QMessageBox.Yes
+
     def handle_dropped_file(self, file_path):
         """Handle file dropped onto the viewer"""
         if not file_path or not os.path.exists(file_path):
@@ -2882,27 +2888,20 @@ class MainWindow(QMainWindow):
             show_message_dialog(self, title="Unsupported File", message=file_error_text, type="warning")
             return
 
-        # Warn the user if there are existing points or masks that will be discarded
-        if len(self.point_manager.points) > 0 or self.sam_manager.propagated or self.matany_manager.propagated:
-            reply = QMessageBox.question(
-                self,
-                "Load New File",
-                "Loading a new file will discard your current points and masks.\n\nContinue?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if reply != QMessageBox.Yes:
-                return
+        if self._confirm_discard_session():
+            self.load_file(file_path)
 
-        self.load_file(file_path)
-        
-    def load_file(self, file_path):
-        """Load a file (consolidated method for both menu and command line usage)"""
+    def _start_new_session(self, file_path):
+        """Clear everything that belongs to the current session. Called by the loaders
+        once the new footage is ready, just before it replaces the current session."""
+        self.sam_manager.close_frame_loader()
+
         # Clear all points and propagation data
         self.point_manager.clear_all()
         self.sam_manager.propagated = False
         self._invalidate_deduplication()
         self.matany_manager.propagated = False
+        self.removal_manager.propagated = False
 
         # Create new session
         self.settings_mgr.create_new_session(file_path)
@@ -2918,15 +2917,18 @@ class MainWindow(QMainWindow):
         self.sidebar.tab_widget.setCurrentIndex(0)
         self.clear_markers()
         self._update_dynamic_widgets()
-        
+
+    def load_file(self, file_path):
+        """Load a file (consolidated method for both menu and command line usage).
+        If it can't be loaded or the user cancels, the current session is kept."""
         file_ext = os.path.splitext(file_path)[1].lower()
-        
+        before_replace = lambda: self._start_new_session(file_path)
+
         try:
-            self.sam_manager.close_frame_loader()
             if file_ext in ['.png', '.jpg', '.jpeg', '.bmp', '.tiff', '.gif', '.webp', '.exr']:
-                framecount = sammie.load_image_sequence(file_path, parent_window=self)
+                framecount = sammie.load_image_sequence(file_path, parent_window=self, before_replace=before_replace)
             else:
-                framecount = sammie.load_video(file_path, parent_window=self)
+                framecount = sammie.load_video(file_path, parent_window=self, before_replace=before_replace)
                 
             if framecount and framecount > 0:
                 # Save video info to session
@@ -2992,13 +2994,11 @@ class MainWindow(QMainWindow):
             self.sidebar.segmentation_tab.sam_model_btn.setEnabled(True)
             # Update frame slider range
             self.frame_slider.setRange(0, framecount-1)
-            # Load points if session was loaded
+            # Points of the session. Always set them, so none are left over from the
+            # previous session when a project without points is loaded.
+            self.point_manager.points = (self.settings_mgr.load_points() if session_loaded else None) or []
+            self._refresh_table()
             if session_loaded:
-                points = self.settings_mgr.load_points()
-                if points:
-                    self.point_manager.points = points
-                    self.point_manager._notify('load_all')
-                
                 # Load UI state from session
                 self._load_session_ui_state()
 
@@ -3051,6 +3051,7 @@ class MainWindow(QMainWindow):
 
     def save_project(self):
         """Save project to file"""
+        self._save_current_ui_state()  # includes the tracking / matting / removal status
         self.settings_mgr.save_session_settings()
 
         save_dialog = QFileDialog(self, "Save Project", "")
@@ -3062,7 +3063,11 @@ class MainWindow(QMainWindow):
         if save_dialog.exec_() == QDialog.Accepted:
             file_name = save_dialog.selectedFiles()[0]
             if file_name:
-                success = sammie.save_project(file_name, parent_window=self)
+                try:
+                    success = sammie.save_project(file_name, parent_window=self)
+                except OSError as e:
+                    report_io_error(e, self)
+                    success = False
                 if success:
                     print(f"Saved project to {file_name}")
                 else:
@@ -3072,8 +3077,15 @@ class MainWindow(QMainWindow):
         """Load project from file"""
         file_name, _ = QFileDialog.getOpenFileName(self, "Load Project", "", "Sammie Files (*.sammie)")
         if file_name:
-            self.sam_manager.close_frame_loader()
-            success = sammie.load_project(file_name, parent_window=self)
+            try:
+                success = sammie.load_project(file_name, parent_window=self,
+                                              before_replace=self.sam_manager.close_frame_loader)
+            except Exception as e:
+                print(f"Error loading project {file_name}: {e}")
+                show_message_dialog(self, title="Could Not Load Project",
+                                    message=f"{os.path.basename(file_name)} could not be loaded:\n\n{e}",
+                                    type="critical")
+                success = False
             if success: 
                 print(f"Loaded project from {file_name}")
                 self.settings_mgr.load_session_settings()
@@ -3128,7 +3140,10 @@ class MainWindow(QMainWindow):
         self.sam_manager.deduplicated = settings_mgr.get_session_setting("is_deduplicated", False)
         self.matany_manager.propagated = settings_mgr.get_session_setting("is_matted", False)
         self.removal_manager.propagated = settings_mgr.get_session_setting("is_removed", False)
-        self.update_tracking_status() # also updates deduplication status
+        # Not update_tracking_status(): it deletes the deduplication backup and clears the
+        # matting status when tracking is incomplete, but here they were just restored
+        self.segmentation_tab.update_tracking_status_helper(self.sam_manager.propagated)
+        self.update_deduplicate_status()
         self.update_matting_status()
         self.update_removal_status()
         # Update display

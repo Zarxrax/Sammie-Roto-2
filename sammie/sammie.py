@@ -1071,13 +1071,44 @@ def remove_backup_mattes():
 # Video / image I/O
 # .........................................................................................
 
-def load_video(video_file, parent_window):
-    """Load video and save frames as images using multi-threaded writers"""
+def _create_staging_dir():
+    """Create an empty folder next to temp_dir where a new session is prepared.
+    The current session stays untouched until _replace_session() is called."""
+    staging_dir = core.temp_dir + ".loading"
+    if os.path.exists(staging_dir):
+        shutil.rmtree(staging_dir)
+    os.makedirs(staging_dir)
+    return staging_dir
+
+
+def _replace_session(staging_dir, before_replace=None):
+    """Replace the current session with the one prepared in staging_dir.
+    before_replace is called first, while the current session still exists."""
+    if before_replace is not None:
+        before_replace()
     if os.path.exists(core.temp_dir):
         shutil.rmtree(core.temp_dir)
-    os.makedirs(core.frames_dir)
-    os.makedirs(core.mask_dir)
-    os.makedirs(core.matting_dir)
+    os.replace(staging_dir, core.temp_dir)
+
+
+def load_video(video_file, parent_window, before_replace=None):
+    """
+    Load video and save frames as images using multi-threaded writers.
+    The current session is only replaced once every frame has been written, so a
+    cancelled or failed import leaves it as it was. before_replace is called just
+    before that. Returns the number of frames, or 0 if the user cancelled.
+    """
+    staging_dir = _create_staging_dir()
+    try:
+        return _load_video(video_file, parent_window, staging_dir, before_replace)
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)  # already gone if the import succeeded
+
+
+def _load_video(video_file, parent_window, staging_dir, before_replace):
+    staging_frames = os.path.join(staging_dir, "frames")
+    for folder in ("frames", "masks", "matting"):
+        os.makedirs(os.path.join(staging_dir, folder))
     print(f"Loading video: {video_file}")
 
     progress_dialog = QProgressDialog("Loading video...", "Cancel", 0, 100, parent_window)
@@ -1100,18 +1131,16 @@ def load_video(video_file, parent_window):
     # Enable threading in the decoder itself for faster demuxing
     stream.thread_type = "AUTO"
 
-    core.VideoInfo.width = stream.width
-    core.VideoInfo.height = stream.height
+    width, height = stream.width, stream.height
     rate = stream.average_rate or stream.guessed_rate or stream.base_rate
     if rate:
-        core.VideoInfo.fps = float(rate)
+        fps = float(rate)
     else:
-        core.VideoInfo.fps = 24.0
+        fps = 24.0
         print("Warning: the video does not report a frame rate, using 24 fps")
     # frames may be None for some containers (e.g. MKV), fall back to counting
-    core.VideoInfo.total_frames = stream.frames or 0
-    total_frames = core.VideoInfo.total_frames
-    core.VideoInfo.color_space = src_cs = int(stream.codec_context.colorspace)  # 1=BT.709, 5=BT.601 etc.
+    total_frames = stream.frames or 0
+    src_cs = int(stream.codec_context.colorspace)  # 1=BT.709, 5=BT.601 etc.
     src_range = int(stream.codec_context.color_range)  # 1=limited, 2=full
 
     frame_count = 0
@@ -1160,7 +1189,7 @@ def load_video(video_file, parent_window):
                 # cv2.imwrite expects BGR
                 frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
 
-                frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{frame_format}")
+                frame_filename = os.path.join(staging_frames, f"{frame_count:05d}.{frame_format}")
                 save_q.put((frame_filename, frame_bgr))
                 frame_count += 1
                 progress.update(1)
@@ -1191,8 +1220,6 @@ def load_video(video_file, parent_window):
             save_q.put(None)
         for t in writers:
             t.join()
-        if os.path.exists(core.temp_dir):
-            shutil.rmtree(core.temp_dir)
         progress_dialog.close()
         if decode_error is not None:
             raise decode_error
@@ -1209,14 +1236,20 @@ def load_video(video_file, parent_window):
 
     if write_errors:
         progress_dialog.close()
-        if os.path.exists(core.temp_dir):
-            shutil.rmtree(core.temp_dir)
         raise IOError(f"Video import failed, {len(write_errors)} frame(s) not written: {write_errors[0]}")
 
     progress_dialog.setValue(100)
     progress_dialog.close()
 
+    if frame_count == 0:
+        raise ValueError(f"No frames could be read from {os.path.basename(video_file)}")
+
+    _replace_session(staging_dir, before_replace)
+    core.VideoInfo.width = width
+    core.VideoInfo.height = height
+    core.VideoInfo.fps = fps
     core.VideoInfo.total_frames = frame_count
+    core.VideoInfo.color_space = src_cs
     settings_mgr.set_session_setting("sequence_start_frame", 0)  # not an image sequence
     return frame_count
 
@@ -1377,9 +1410,12 @@ def read_image(path):
     return img[..., ::-1].copy()  # RGB -> BGR
 
 
-def load_image_sequence(image_path, parent_window):
+def load_image_sequence(image_path, parent_window, before_replace=None):
     """
     Load an image or image sequence. Detects sequences automatically and prompts user.
+    The current session is only replaced once every image has been imported, so a
+    cancelled or failed import leaves it as it was. before_replace is called just
+    before that. Returns the number of frames, or 0 if cancelled or failed.
     """
     is_sequence, sequence_files, sequence_base_name = detect_image_sequence(image_path)
     files_to_load = [image_path]
@@ -1403,11 +1439,17 @@ def load_image_sequence(image_path, parent_window):
         else:
             return 0
 
-    if os.path.exists(core.temp_dir):
-        shutil.rmtree(core.temp_dir)
-    os.makedirs(core.frames_dir)
-    os.makedirs(core.mask_dir)
-    os.makedirs(core.matting_dir)
+    staging_dir = _create_staging_dir()
+    try:
+        return _load_images(files_to_load, sequence_base_name, parent_window, staging_dir, before_replace)
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)  # already gone if the import succeeded
+
+
+def _load_images(files_to_load, sequence_base_name, parent_window, staging_dir, before_replace):
+    staging_frames = os.path.join(staging_dir, "frames")
+    for folder in ("frames", "masks", "matting"):
+        os.makedirs(os.path.join(staging_dir, folder))
 
     print(f"Loading {'image sequence' if len(files_to_load) > 1 else 'image'}: {len(files_to_load)} file(s)")
 
@@ -1427,13 +1469,7 @@ def load_image_sequence(image_path, parent_window):
                             message=f"Could not load image: {files_to_load[0]}", type="critical")
         return 0
 
-    core.VideoInfo.height, core.VideoInfo.width = first_image.shape[:2]
-    core.VideoInfo.fps = 24.0
-    core.VideoInfo.total_frames = len(files_to_load)
-
     def abort(message):
-        if os.path.exists(core.temp_dir):
-            shutil.rmtree(core.temp_dir)
         progress_dialog.close()
         show_message_dialog(parent_window, title="Error", message=message, type="critical")
         return 0
@@ -1452,22 +1488,25 @@ def load_image_sequence(image_path, parent_window):
         source_ext = os.path.splitext(source_path)[1].lower()
         if source_ext in ['.png', '.jpg', '.jpeg']:
             output_ext = 'jpg' if source_ext == '.jpeg' else source_ext.lstrip('.')
-            frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{output_ext}")
+            frame_filename = os.path.join(staging_frames, f"{frame_count:05d}.{output_ext}")
             shutil.copy(source_path, frame_filename)
         else:
-            frame_filename = os.path.join(core.frames_dir, f"{frame_count:05d}.{app_frame_format}")
+            frame_filename = os.path.join(staging_frames, f"{frame_count:05d}.{app_frame_format}")
             core.imwrite(frame_filename, image)
 
         progress_dialog.setValue((frame_count + 1) * 100 // len(files_to_load))
         QApplication.processEvents()
 
         if progress_dialog.wasCanceled():
-            if os.path.exists(core.temp_dir):
-                shutil.rmtree(core.temp_dir)
             progress_dialog.close()
             return 0
 
     progress_dialog.setValue(100)
+
+    _replace_session(staging_dir, before_replace)
+    core.VideoInfo.height, core.VideoInfo.width = first_image.shape[:2]
+    core.VideoInfo.fps = 24.0
+    core.VideoInfo.total_frames = len(files_to_load)
 
     # Remember the source numbering so sequence exports can start from the same frame number
     settings_mgr.set_session_setting("sequence_start_frame", get_sequence_start_frame(files_to_load))
@@ -1521,16 +1560,15 @@ def restore_video_info():
                 core.VideoInfo.total_frames = session_frames
 
 
-def load_project(file_name, parent_window):
+def load_project(file_name, parent_window, before_replace=None):
     """Load a .sammie project.
 
     The archive is validated and extracted into a staging folder first; the
     current session in temp_dir is only replaced once extraction succeeded,
     so a corrupt or unreadable project never destroys unsaved work.
+    before_replace is called just before that.
     """
-    staging_dir = core.temp_dir + ".loading"
-    if os.path.exists(staging_dir):
-        shutil.rmtree(staging_dir)
+    staging_dir = None
     progress = None
 
     try:
@@ -1539,9 +1577,11 @@ def load_project(file_name, parent_window):
             if bad_member is not None:
                 raise zipfile.BadZipFile(f"Corrupt entry in project file: {bad_member}")
             file_list = zipf.namelist()
+            if not any(name.startswith("frames/") and not name.endswith("/") for name in file_list):
+                raise ValueError("This is not a Sammie-Roto project, or it contains no frames.")
             total_files = len(file_list)
 
-            os.makedirs(staging_dir, exist_ok=True)
+            staging_dir = _create_staging_dir()
 
             if total_files > 0:
                 progress = QProgressDialog("Extracting files...", "", 0, total_files, parent_window)
@@ -1563,13 +1603,11 @@ def load_project(file_name, parent_window):
                 QApplication.processEvents()
 
         # Extraction succeeded: swap the staged project in for the current session
-        if os.path.exists(core.temp_dir):
-            shutil.rmtree(core.temp_dir)
-        os.replace(staging_dir, core.temp_dir)
+        _replace_session(staging_dir, before_replace)
         return True
 
     except Exception:
-        if os.path.exists(staging_dir):
+        if staging_dir is not None:
             shutil.rmtree(staging_dir, ignore_errors=True)
         raise
 
@@ -1579,6 +1617,12 @@ def load_project(file_name, parent_window):
 
 
 def save_project(file_name, parent_window):
+    """Save the session as a .sammie project. Returns 1, or 0 if the user cancelled.
+
+    The archive is written under a temporary name and only takes the final name once
+    it is complete, so cancelling or an error never damages an existing project.
+    """
+    part_file = file_name + ".part"
     total_files = 0
     all_files = []
 
@@ -1597,13 +1641,9 @@ def save_project(file_name, parent_window):
     QApplication.processEvents()
 
     try:
-        with zipfile.ZipFile(file_name, 'w', zipfile.ZIP_STORED) as zipf:
+        with zipfile.ZipFile(part_file, 'w', zipfile.ZIP_STORED) as zipf:
             for i, (file_path, arcname) in enumerate(all_files):
                 if progress.wasCanceled():
-                    try:
-                        os.remove(file_name)
-                    except Exception:
-                        pass
                     return 0
 
                 progress.setValue(i)
@@ -1611,19 +1651,15 @@ def save_project(file_name, parent_window):
                 QApplication.processEvents()
                 zipf.write(file_path, arcname)
 
+        os.replace(part_file, file_name)
         progress.setValue(total_files)
         QApplication.processEvents()
 
-    except Exception as e:
+    finally:
         progress.close()
         try:
-            os.remove(file_name)
-        except Exception:
+            os.remove(part_file)  # only still there if cancelled or failed
+        except OSError:
             pass
-        raise e
-
-    finally:
-        if not progress.wasCanceled():
-            progress.close()
 
     return 1
