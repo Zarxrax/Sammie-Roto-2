@@ -377,30 +377,33 @@ class SequenceExportWorker(BaseExportWorker):
                         frame_num, view_options, self.points,
                         return_numpy=True, object_id_filter=obj_id
                     )
-                    
-                    if mask_array is not None and mask_array.max() > 0:
-                        # Convert to grayscale if needed
-                        if len(mask_array.shape) == 3 and mask_array.shape[2] > 1:
-                            mask_array = mask_array[:, :, 0]
-                        
-                        # Normalize to 0-1 range
-                        if mask_array.dtype == np.uint8:
-                            mask_array = mask_array.astype(np.float32) / 255.0
-                        elif mask_array.dtype != np.float32:
-                            mask_array = mask_array.astype(np.float32)
-                        
-                        # Generate layer name
-                        object_name = object_names.get(str(obj_id), "")
-                        if obj_id == COMBINED_OBJECT_ID:
-                            layer_name = 'Combined.Y'
-                        elif object_name:
-                            sanitized_name = self._sanitize_name(object_name)
-                            layer_name = f'{obj_id}_{sanitized_name}.Y'
-                        else:
-                            layer_name = f'Object_{obj_id}.Y'
-                        
-                        exr_data[layer_name] = mask_array
-                
+
+                    # Always write every layer, black if the object isn't visible, so the
+                    # sequence has no missing frames and the same layers on all of them
+                    if mask_array is None:
+                        mask_array = np.zeros((VideoInfo.height, VideoInfo.width), dtype=np.uint8)
+                    # Convert to grayscale if needed
+                    if len(mask_array.shape) == 3 and mask_array.shape[2] > 1:
+                        mask_array = mask_array[:, :, 0]
+
+                    # Normalize to 0-1 range
+                    if mask_array.dtype == np.uint8:
+                        mask_array = mask_array.astype(np.float32) / 255.0
+                    elif mask_array.dtype != np.float32:
+                        mask_array = mask_array.astype(np.float32)
+
+                    # Generate layer name
+                    object_name = object_names.get(str(obj_id), "")
+                    if obj_id == COMBINED_OBJECT_ID:
+                        layer_name = 'Combined.Y'
+                    elif object_name:
+                        sanitized_name = self._sanitize_name(object_name)
+                        layer_name = f'{obj_id}_{sanitized_name}.Y'
+                    else:
+                        layer_name = f'Object_{obj_id}.Y'
+
+                    exr_data[layer_name] = mask_array
+
                 # Include original frame if requested
                 if self.settings.include_original:
                     original_view_options = {'view_mode': 'None'}
@@ -428,9 +431,8 @@ class SequenceExportWorker(BaseExportWorker):
                             exr_data['Y'] = original_array
                 
                 # Write EXR file
-                if exr_data:
-                    self._write_exr_file(frame_path, exr_data)
-                    exported_files.append(frame_path)
+                self._write_exr_file(frame_path, exr_data)
+                exported_files.append(frame_path)
                 
                 progress = int((i + 1) / self.export_frame_count * 100)
                 self.progress_updated.emit(progress)
