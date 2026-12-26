@@ -33,8 +33,12 @@ class ExportPathManager:
         
         # Get in/out points
         total_frames = VideoInfo.total_frames
-        in_point = self.settings_mgr.get_session_setting("in_point", 0)
-        out_point = self.settings_mgr.get_session_setting("out_point", total_frames - 1)
+        in_point = self.settings_mgr.get_session_setting("in_point", None)
+        out_point = self.settings_mgr.get_session_setting("out_point", None)
+        if in_point is None:
+            in_point = 0
+        if out_point is None:
+            out_point = total_frames - 1
         
         # Get timestamp
         now = datetime.datetime.now()
@@ -764,6 +768,9 @@ class ExportDialog(QDialog):
     
     def _export_finished(self, success, message):
         """Handle export completion"""
+        # Check this first: closing the progress dialog also emits its canceled signal
+        cancelled = bool(self.export_worker and self.export_worker.should_cancel)
+
         if self.progress_dialog:
             self.progress_dialog.close()
             self.progress_dialog = None
@@ -771,7 +778,6 @@ class ExportDialog(QDialog):
         self.export_btn.setEnabled(True)
         
         # Show completion message
-        cancelled = bool(self.export_worker and self.export_worker.should_cancel)
         if success:
             show_message_dialog(self, title="Export Complete", message=message, type="info")
         elif cancelled:
