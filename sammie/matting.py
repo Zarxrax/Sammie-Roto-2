@@ -338,9 +338,8 @@ class MatAnyManager(MattingManager):
         use_combined = combined and len(object_ids) > 1
         if use_combined:
             combine_ids = object_ids
-            earliest_keyframe = min(kf[0] for kf in object_keyframes.values())
             object_ids = [core.COMBINED_OBJECT_ID]
-            object_keyframes = {core.COMBINED_OBJECT_ID: [earliest_keyframe]}
+            object_keyframes = {core.COMBINED_OBJECT_ID: self._get_combined_keyframes(combine_ids, object_keyframes)}
         else:
             combine_ids = None
 
@@ -367,7 +366,6 @@ class MatAnyManager(MattingManager):
         images = self._collect_image_paths(start_frame, end_frame)
 
         operations_completed = 0
-        failed = False
 
         # Process each object with its keyframes
         for object_id, keyframes in object_keyframes.items():
@@ -384,14 +382,13 @@ class MatAnyManager(MattingManager):
                     start_frame=start_frame, combine_ids=combine_ids
                 )
             except Exception:
-                # e.g. a matte could not be written: close progress UI and let the caller report it
+                # e.g. out of memory, or a matte could not be written: close progress UI and let the caller report it
                 pbar.close()
                 progress_dialog.close()
                 self.propagated = False
                 raise
 
-            if not success:
-                failed = not progress_dialog.wasCanceled()
+            if not success:  # cancelled
                 break
 
             # Update operations completed for this object
@@ -415,11 +412,6 @@ class MatAnyManager(MattingManager):
             self.propagated = False
             progress_dialog.close()
             return 0
-        elif failed:
-            print("Matting failed, see the messages above")
-            self.propagated = False
-            progress_dialog.close()
-            return 0
         else:
             progress_dialog.setValue(100)
             if frame_count == frames_to_process:
@@ -429,6 +421,29 @@ class MatAnyManager(MattingManager):
             print("Matting completed")
             self._notify('matting_complete')
             return 1
+
+    def _get_combined_keyframes(self, object_ids, object_keyframes):
+        """
+        Keyframes for a combined matte: the earliest one, plus the first keyframe of every
+        object that isn't visible yet on the ones before it. The union mask replaces the
+        matte on each keyframe, so a keyframe is only used if no object would be lost there.
+        """
+        keyframes = []
+        included = set()  # objects that are part of the matte so far
+        for object_id, frames in sorted(object_keyframes.items(), key=lambda item: item[1][0]):
+            frame = frames[0]
+            if object_id in included or frame in keyframes:
+                continue
+            missing = [i for i in sorted(included) if not os.path.exists(
+                os.path.join(core.mask_dir, f"{frame:05d}", core.matte_filename(i)))]
+            if missing:
+                print(f"Warning: Object {object_id} is not included in the combined matte, because "
+                      f"object {missing[0]} has no mask on frame {frame}. Track the objects before matting.")
+                continue
+            keyframes.append(frame)
+            masks = core.load_postprocessed_masks_for_frame(frame, object_ids, return_combined=False)
+            included.update(i for i, mask in masks.items() if np.any(mask))
+        return keyframes
 
     def _process_object_with_keyframes(self, images, object_id, keyframes, frame_count, device, progress_dialog,
                                        operations_completed, total_operations, pbar, parent_window, start_frame=0,
@@ -452,7 +467,7 @@ class MatAnyManager(MattingManager):
                          loading a single object mask from disk
 
         Returns:
-            bool: True if successful, False if cancelled or failed
+            bool: True if successful, False if cancelled. Raises an exception on failure.
         """
         first_keyframe = keyframes[0]
 
@@ -464,7 +479,7 @@ class MatAnyManager(MattingManager):
         mask, original_size = self._load_mask_for_matting(object_id, first_keyframe, device,
                                                           combine_ids=combine_ids)
         if mask is None:
-            return False
+            raise RuntimeError(f"There is no mask for {core.object_label(object_id)} on frame {first_keyframe}.")
 
         # Special case for single frame
         if len(images) == 1:
@@ -489,12 +504,16 @@ class MatAnyManager(MattingManager):
 
             current_keyframe = keyframes[i]
 
+            if combine_ids and i > 0:
+                # A new object appears here. In the memory of the previous frames its area
+                # is background, which would remove it from the matte again.
+                self.processor = self._new_processor()
+
             # Load mask for current keyframe (refresh for each segment)
             mask, original_size = self._load_mask_for_matting(object_id, current_keyframe, device,
                                                               combine_ids=combine_ids)
             if mask is None:
-                pbar.write(f"Failed to load mask for {core.object_label(object_id)} at keyframe {current_keyframe}")
-                return False
+                raise RuntimeError(f"There is no mask for {core.object_label(object_id)} on frame {current_keyframe}.")
 
             # Determine end frame for this segment
             if i == len(keyframes) - 1:
@@ -534,9 +553,7 @@ class MatAnyManager(MattingManager):
 
         except Exception as e:
             pbar.write(f"Error processing single frame: {e}")
-            if isinstance(e, OSError):
-                raise
-            return False
+            raise
 
     def _process_forward(self, images, mask, object_id, start_frame, original_size, device, progress_dialog,
                          operations_completed, total_operations, parent_window, end_frame=None, pbar=None,
@@ -560,7 +577,7 @@ class MatAnyManager(MattingManager):
             start_frame_offset: Offset for mapping array indices to absolute frame numbers
 
         Returns:
-            bool: True if successful, False if cancelled or failed
+            bool: True if successful, False if cancelled. Raises an exception on failure.
         """
         if end_frame is None:
             end_frame = start_frame + len(images)
@@ -623,9 +640,7 @@ class MatAnyManager(MattingManager):
         except Exception as e:
             pbar.write(f"Error in forward processing: {e}")
             self._force_display_update(parent_window, last_frame_number)
-            if isinstance(e, OSError):
-                raise
-            return False
+            raise  # e.g. out of memory: the caller tells the user
         finally:
             frames.close()
 
@@ -691,9 +706,7 @@ class MatAnyManager(MattingManager):
         except Exception as e:
             pbar.write(f"Error in backward processing: {e}")
             self._force_display_update(parent_window, last_frame_number)
-            if isinstance(e, OSError):
-                raise
-            return False
+            raise  # e.g. out of memory: the caller tells the user
         finally:
             frames.close()
 

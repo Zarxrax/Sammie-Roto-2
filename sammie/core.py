@@ -255,17 +255,13 @@ class PointManager(CallbackMixin):
 
     def clear_frame(self, frame):
         """Clear points for a frame"""
-        import shutil
         before_count = len(self.points)
         points_to_remove = [p for p in self.points if p['frame'] == frame]
         self.points = [p for p in self.points if p['frame'] != frame]
         removed_count = before_count - len(self.points)
 
         if removed_count > 0:
-            # Remove mask files for this frame
-            frame_mask_dir = os.path.join(mask_dir, f"{frame:05d}")
-            if os.path.exists(frame_mask_dir):
-                shutil.rmtree(frame_mask_dir)
+            remove_masks_of_points(points_to_remove)
             settings_mgr = get_settings_manager()
             settings_mgr.save_points(self.points)
             self._notify('clear_frame', frame=frame, count=removed_count, points=points_to_remove)
@@ -360,6 +356,15 @@ def matte_stem(object_id):
 def matte_filename(object_id):
     """File name of an object's mask/matte: '<id>.png', or 'combined.png' for the combined matte."""
     return f"{matte_stem(object_id)}.png"
+
+
+def remove_masks_of_points(points):
+    """Delete the masks that points belong to. Masks of other objects on the same frames
+    are kept: they may come from tracking, so replaying the points wouldn't restore them."""
+    for frame, object_id in {(p['frame'], p['object_id']) for p in points}:
+        mask_filename = os.path.join(mask_dir, f"{frame:05d}", matte_filename(object_id))
+        if os.path.exists(mask_filename):
+            os.remove(mask_filename)
 
 
 def combined_matte_path(frame_number):
