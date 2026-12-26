@@ -387,6 +387,9 @@ class MatAnyManager(MattingManager):
                 progress_dialog.close()
                 self.propagated = False
                 raise
+            finally:
+                # Between frames the cache is kept, because emptying it costs time
+                core.DeviceManager.clear_cache()
 
             if not success:  # cancelled
                 break
@@ -615,7 +618,6 @@ class MatAnyManager(MattingManager):
                 mat_filename = os.path.join(core.matting_dir, f"{frame_number:05d}", core.matte_filename(object_id))
                 os.makedirs(os.path.dirname(mat_filename), exist_ok=True)
                 core.imwrite(mat_filename, mat)
-                core.DeviceManager.clear_cache()
 
                 # Update display at the specified frequency
                 if frame_number % display_update_frequency == 0:
@@ -681,7 +683,6 @@ class MatAnyManager(MattingManager):
                 mat_filename = os.path.join(core.matting_dir, f"{frame_number:05d}", core.matte_filename(object_id))
                 os.makedirs(os.path.dirname(mat_filename), exist_ok=True)
                 core.imwrite(mat_filename, mat)
-                core.DeviceManager.clear_cache()
 
                 # Update display at the specified frequency
                 if frame_number % display_update_frequency == 0:
