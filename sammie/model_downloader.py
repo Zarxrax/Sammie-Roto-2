@@ -237,6 +237,7 @@ class ModelDownloadDialog(QDialog):
         self._worker: _DownloadWorker | None = None
         self._thread: QThread | None = None
         self._success = False
+        self._downloading = False
 
         self.setWindowTitle(title)
         self.setMinimumWidth(520)
@@ -315,6 +316,7 @@ class ModelDownloadDialog(QDialog):
         self._worker.all_done.connect(self._on_all_done)
         self._worker.cancelled.connect(self._on_cancelled)
 
+        self._downloading = True
         self._thread.start()
 
     # ------------------------------------------------------------------
@@ -350,7 +352,7 @@ class ModelDownloadDialog(QDialog):
 
     @Slot(int, str)
     def _on_file_error(self, idx: int, message: str) -> None:
-        self._thread.quit()
+        self._downloading = False
         spec = self._specs[idx]
         self._status_label.setText(f"Failed to download  {spec.filename}")
         self._error_label.setText(f"Error: {message}")
@@ -365,7 +367,7 @@ class ModelDownloadDialog(QDialog):
 
     @Slot()
     def _on_all_done(self) -> None:
-        self._thread.quit()
+        self._downloading = False
         self._success = True
         self.accept() # auto-close
         #self._status_label.setText("All models downloaded successfully.")
@@ -375,13 +377,13 @@ class ModelDownloadDialog(QDialog):
 
     @Slot()
     def _on_cancelled(self) -> None:
-        self._thread.quit()
+        self._downloading = False
         self.reject()
 
     def _on_cancel(self) -> None:
         if self._worker:
             self._worker.abort()
-        # Dialog will close when the worker emits cancelled or we force-close
+        # Dialog will close when the worker emits cancelled
         self._cancel_btn.setEnabled(False)
         self._status_label.setText("Cancelling…")
 
@@ -389,13 +391,20 @@ class ModelDownloadDialog(QDialog):
     # Cleanup
     # ------------------------------------------------------------------
 
-    def closeEvent(self, event):  # noqa: N802
-        if self._thread and self._thread.isRunning():
-            if self._worker:
-                self._worker.abort()
-            self._thread.quit()
-            self._thread.wait(3000)
-        super().closeEvent(event)
+    def reject(self) -> None:
+        # Also called for Esc and the window's close button. While a file is downloading,
+        # only cancel: the dialog closes once the worker reports that it has stopped.
+        if self._downloading:
+            self._on_cancel()
+        else:
+            super().reject()
+
+    def done(self, result: int) -> None:
+        # Every way of closing ends here. The worker has finished by now, but Qt aborts
+        # the application if the thread is still running when the dialog is deleted.
+        self._thread.quit()
+        self._thread.wait()
+        super().done(result)
 
     @property
     def succeeded(self) -> bool:
