@@ -2852,22 +2852,9 @@ class MainWindow(QMainWindow):
             "*.mp4 *.m4v *.mkv *.mov *.avi *.webm *.png *.jpg *.jpeg *.bmp *.tiff *.gif *.webp *.exr"
         )
         
-        if file_name and self._confirm_discard_session():
+        if file_name:
             if not self.load_file(file_name):
                 print("Failed to load file or loading was cancelled.")
-
-    def _confirm_discard_session(self):
-        """Ask before loading a new file if there are points or masks that would be lost"""
-        if not (self.point_manager.points or self.sam_manager.propagated or self.matany_manager.propagated):
-            return True
-        reply = QMessageBox.question(
-            self,
-            "Load New File",
-            "Loading a new file will discard your current points and masks.\n\nContinue?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        return reply == QMessageBox.Yes
 
     def handle_dropped_file(self, file_path):
         """Handle file dropped onto the viewer"""
@@ -2888,9 +2875,20 @@ class MainWindow(QMainWindow):
             show_message_dialog(self, title="Unsupported File", message=file_error_text, type="warning")
             return
 
-        if self._confirm_discard_session():
-            self.load_file(file_path)
+        # Warn the user if there are existing points or masks that will be discarded
+        if len(self.point_manager.points) > 0 or self.sam_manager.propagated or self.matany_manager.propagated:
+            reply = QMessageBox.question(
+                self,
+                "Load New File",
+                "Loading a new file will discard your current points and masks.\n\nContinue?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
 
+        self.load_file(file_path)
+        
     def _start_new_session(self, file_path):
         """Clear everything that belongs to the current session. Called by the loaders
         once the new footage is ready, just before it replaces the current session."""
