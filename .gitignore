@@ -7,6 +7,7 @@ sammie_settings.json
 sammie_settings.conf
 checkpoints/matanyone.pth
 checkpoints/matanyone2.pth
+checkpoints/matanyone_e.pth
 checkpoints/sam2.1_hiera_base_plus.pt
 checkpoints/sam2.1_hiera_large.pt
 checkpoints/sam2.1_anime_v1.pt

@@ -33,10 +33,29 @@ class SamManager(core.CallbackMixin):
         super().__init__()
         self.model = None
         self.loaded_model_name = None
+        self._released = False  # whether the model waits outside the VRAM until it is used
         self.predictor = None
         self.inference_state = None
         self.propagated = False  # whether we have propagated the masks
         self.deduplicated = False  # whether we have deduplicated the masks
+
+    @property
+    def predictor(self):
+        if self._released:
+            self._released = False
+            print("Loading the segmentation model again")
+            self.load_model_to_device()
+        return self._predictor
+
+    @predictor.setter
+    def predictor(self, predictor):
+        self._released = False
+        self._predictor = predictor
+
+    def release_memory_until_used(self):
+        """Free the VRAM for another program. The model comes back by itself when it is needed."""
+        self.offload_model_to_cpu()
+        self._released = self._predictor is not None and core.DeviceManager.get_device().type != 'cpu'
 
     def ensure_text_search_available(self, parent_window=None):
         """Check that find_by_text() can run, downloading the detector if it is missing"""
@@ -100,8 +119,9 @@ class SamManager(core.CallbackMixin):
         if device.type == 'cpu':
             return  # Already on CPU, nothing to do
 
-        if self.predictor is not None:
-            self.predictor.to('cpu')
+        self._released = False
+        if self._predictor is not None:
+            self._predictor.to('cpu')
             core.DeviceManager.clear_cache()
 
     def load_model_to_device(self):
@@ -110,8 +130,9 @@ class SamManager(core.CallbackMixin):
         if device.type == 'cpu':
             return  # Already on CPU, nothing to do
 
-        if self.predictor is not None:
-            self.predictor.to(device)
+        self._released = False
+        if self._predictor is not None:
+            self._predictor.to(device)
 
     def close_frame_loader(self):
         """Stop background frame reads. Call before frame files are replaced."""
@@ -280,7 +301,7 @@ class SamManager(core.CallbackMixin):
 
     def _preview_prompts(self, frame_number, object_id, points, labels, box):
         """Mask for these prompts, or None. The state is left as it was."""
-        if self.predictor is None or self.inference_state is None:
+        if self._predictor is None or self.inference_state is None:
             return None
 
         snapshot = self._snapshot_frame_state(object_id, frame_number)

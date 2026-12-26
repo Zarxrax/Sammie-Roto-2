@@ -81,6 +81,10 @@ class ApplicationSettings:
     export_multiple: bool = False
     export_folder_path: str = ""
 
+    # Render queue
+    queue_folder: str = ""
+    queue_config: str = ""
+
 @dataclass  
 class SessionSettings:
     """Session-specific settings that are saved with each video/project"""

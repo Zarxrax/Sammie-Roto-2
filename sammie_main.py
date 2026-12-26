@@ -30,6 +30,7 @@ from sammie.export_image_dialog import ImageExportDialog
 from sammie.export_dialog import ExportDialog
 from sammie.text_search_dialog import TextSearchDialog
 from sammie.settings_dialog import SettingsDialog
+from sammie import render_queue
 from sammie.settings_manager import get_settings_manager, initialize_settings, ApplicationSettings
 
 # Import GUI widgets
@@ -1425,6 +1426,19 @@ class MainWindow(QMainWindow):
         
         self._add_menu_actions(view_menu, view_actions)
         
+        # Queue menu
+        self.queue_menu = None
+        if render_queue.is_supported():
+            self.queue_actions = render_queue.QueueActions(self)
+            self.queue_menu = menubar.addMenu("Queue")
+            self._add_menu_actions(self.queue_menu, [
+                ("Add to Queue", self.queue_actions.add_project),
+                ("Start Queue", self.queue_actions.start),
+                ("Queue Status", self.queue_actions.show_status),
+                (None, None),  # Separator
+                ("Queue Settings", self.queue_actions.show_settings),
+            ])
+
         # Help menu
         help_menu = menubar.addMenu("Help")
         help_actions = [

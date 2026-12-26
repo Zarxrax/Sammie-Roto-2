@@ -105,6 +105,8 @@ def make_window(job):
             # Opening other files would mix up the clips. The rest of the tabs are not needed.
             for action in self.file_menu.actions():
                 action.setEnabled(False)
+            if self.queue_menu is not None:
+                self.queue_menu.menuAction().setVisible(False)
             for tab in (self.sidebar.matting_tab, self.sidebar.removal_tab):
                 self.sidebar.tab_widget.setTabEnabled(self.sidebar.tab_widget.indexOf(tab), False)
             self.stop_timer = QTimer(self)
