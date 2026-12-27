@@ -165,33 +165,55 @@ class MattingManager(core.CallbackMixin):
         self.propagated = False
         print("Matting data cleared")
 
-    def _prepare_matte_output(self, use_combined, start_frame, end_frame):
-        """
-        Create the matting directory and remove matte files that the coming run makes stale.
+    @staticmethod
+    def _uses_combined(points_list, combined):
+        """True if a run with these options makes a combined matte (it needs several objects)"""
+        return combined and len({point['object_id'] for point in points_list if 'object_id' in point}) > 1
 
-        Combined run: delete every per-object matte (all frames), since the combined
-        matte replaces them.
-        Per-object run: delete combined mattes in the frames being processed, or they
-        would show up as a "Combined" export entry and be unioned over the fresh mattes.
+    @staticmethod
+    def _find_mattes_to_replace(use_combined):
         """
+        Find the mattes that a run would delete: a project has either per-object mattes or a
+        combined one, so a combined run replaces the per-object mattes of every frame, and a
+        per-object run the combined ones.
+        """
+        if not os.path.isdir(core.matting_dir):
+            return []
+        combined_name = core.matte_filename(core.COMBINED_OBJECT_ID)
+        return [
+            os.path.join(folder, name)
+            for folder, _, names in os.walk(core.matting_dir)
+            for name in names if (name != combined_name) == use_combined
+        ]
+
+    def confirm_replacing_mattes(self, points_list, combined, parent_window):
+        """
+        Ask before a run that would delete the mattes of the other kind (see
+        _find_mattes_to_replace). Returns True to go on, which includes having none.
+        """
+        use_combined = self._uses_combined(points_list, combined)
+        if not self._find_mattes_to_replace(use_combined):
+            return True
+
+        old, new = ("mattes of the individual objects", "combined matte") if use_combined else \
+                   ("combined matte", "mattes of the individual objects")
+        msg_box = QMessageBox(parent_window)
+        msg_box.setIcon(QMessageBox.Icon.Warning)
+        msg_box.setWindowTitle("Replace Mattes")
+        msg_box.setText(f"This project already has the {old}. The new {new} will replace "
+                        f"{'them' if use_combined else 'it'} on all frames, including the ones outside "
+                        "the in and out markers.\n\nTo keep the current result, cancel and export it first.")
+        continue_button = msg_box.addButton("Continue", QMessageBox.ButtonRole.AcceptRole)
+        cancel_button = msg_box.addButton(QMessageBox.StandardButton.Cancel)
+        msg_box.setDefaultButton(cancel_button)
+        msg_box.exec()
+        return msg_box.clickedButton() is continue_button
+
+    def _prepare_matte_output(self, use_combined):
+        """Create the matting directory and delete the mattes that this run replaces"""
         os.makedirs(core.matting_dir, exist_ok=True)
-
-        if use_combined:
-            combined_name = core.matte_filename(core.COMBINED_OBJECT_ID)
-            for frame_dirname in os.listdir(core.matting_dir):
-                frame_dir = os.path.join(core.matting_dir, frame_dirname)
-                if os.path.isdir(frame_dir):
-                    for f in os.listdir(frame_dir):
-                        if f != combined_name:
-                            os.remove(os.path.join(frame_dir, f))
-        else:
-            for frame_number in range(start_frame, end_frame + 1):
-                stale = core.combined_matte_path(frame_number)
-                if os.path.exists(stale):
-                    try:
-                        os.remove(stale)
-                    except OSError as e:
-                        print(f"Could not remove stale combined matte {stale}: {e}")
+        for path in self._find_mattes_to_replace(use_combined):
+            os.remove(path)
 
     def load_matting_model(self, load_to_cpu=False, parent_window=None):
         raise NotImplementedError("Subclasses must implement load_matting_model()")
@@ -330,7 +352,7 @@ class MatAnyManager(MattingManager):
 
         # When combined mode is requested, run a single pass using the union of all
         # object masks loaded in memory — no files are written to disk.
-        use_combined = combined and len(object_ids) > 1
+        use_combined = self._uses_combined(points_list, combined)
 
         # The combined matte is planned around the objects with points in the range
         combined_keyframes, left_out = [], {}
@@ -385,10 +407,10 @@ class MatAnyManager(MattingManager):
                 else:
                     total_operations += keyframes[i + 1] - keyframes[i]
 
-        progress_dialog, pbar = self._make_progress_dialog(parent_window, total_operations)
+        # Create the matting directory and delete the mattes this run replaces
+        self._prepare_matte_output(use_combined)
 
-        # Create the matting directory and clear mattes this run makes stale
-        self._prepare_matte_output(use_combined, start_frame, end_frame)
+        progress_dialog, pbar = self._make_progress_dialog(parent_window, total_operations)
 
         images = self._collect_image_paths(start_frame, end_frame)
 
@@ -987,15 +1009,15 @@ class VideoMaMaManager(MattingManager):
 
         # When combined mode is requested, run a single pass using the union of all
         # object masks loaded in memory — no files are written to disk.
-        use_combined = combined and len(object_ids) > 1
+        use_combined = self._uses_combined(points_list, combined)
         if use_combined:
             combine_ids = object_ids
             object_ids = [core.COMBINED_OBJECT_ID]
         else:
             combine_ids = None
 
-        # Create the matting directory and clear mattes this run makes stale
-        self._prepare_matte_output(use_combined, start_frame, end_frame)
+        # Create the matting directory and delete the mattes this run replaces
+        self._prepare_matte_output(use_combined)
 
         # Calculate total operations for progress tracking
         total_operations = len(self._generate_windows(frames_to_process, batch_size, overlap)) * len(object_ids)
