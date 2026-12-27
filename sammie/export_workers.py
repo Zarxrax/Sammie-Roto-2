@@ -37,6 +37,10 @@ def sequence_frame_filename(base_filename: str, frame_num: int, ext: str,
     return f"{base_filename}.{frame_num + offset:04d}.{ext}"
 
 
+class ExportError(Exception):
+    """An export problem to show to the user as it is, without a traceback"""
+
+
 class BaseExportWorker(QThread):
     """Base worker thread for exports"""
     
@@ -86,6 +90,14 @@ class BaseExportWorker(QThread):
         
         return view_options
     
+    def _no_image_error(self, frame_num: int) -> ExportError:
+        """Error for a frame without an image. Skipping it would shorten the video or leave
+        a gap in the sequence, or report success without having written anything."""
+        if not self.points:
+            return ExportError("Nothing to export: there are no objects. "
+                               "Add points on the Segmentation tab first.")
+        return ExportError(f"Export stopped: there is no {self.settings.output_type} image for frame {frame_num}.")
+
     @staticmethod
     def _sanitize_name(name: str) -> str:
         """Sanitize name for use in filenames or layer names"""
@@ -120,6 +132,8 @@ class VideoExportWorker(BaseExportWorker):
                 self.finished.emit(True, f"Video exported successfully{frame_range_msg} to {self.output_paths[0]}")
         except InterruptedError as e:
             # User cancelled - emit with cancel message
+            self.finished.emit(False, str(e))
+        except ExportError as e:
             self.finished.emit(False, str(e))
         except Exception as e:
             import traceback
@@ -219,7 +233,7 @@ class VideoExportWorker(BaseExportWorker):
                 )
                 
                 if frame_array is None:
-                    continue
+                    raise self._no_image_error(frame_num)
                 
                 # Handle alpha channel
                 if has_alpha and frame_array.shape[2] != 4:
@@ -318,6 +332,8 @@ class SequenceExportWorker(BaseExportWorker):
                 raise ValueError(f"Unsupported sequence format: {self.format.format_id}")
         except InterruptedError as e:
             # User cancelled - emit with cancel message
+            self.finished.emit(False, str(e))
+        except ExportError as e:
             self.finished.emit(False, str(e))
         except Exception as e:
             import traceback
@@ -484,24 +500,26 @@ class SequenceExportWorker(BaseExportWorker):
                     return_numpy=True, object_id_filter=object_id_filter
                 )
                 
-                if frame_array is not None:
-                    # Handle alpha channel
-                    if has_alpha and frame_array.shape[2] != 4:
-                        alpha_channel = np.full((frame_array.shape[0], frame_array.shape[1], 1), 255, dtype=np.uint8)
-                        frame_array = np.concatenate([frame_array, alpha_channel], axis=2)
-                    elif not has_alpha and frame_array.shape[2] == 4:
-                        frame_array = frame_array[:, :, :3]
+                if frame_array is None:
+                    raise self._no_image_error(frame_num)
 
-                    # Save PNG
-                    if has_alpha:
-                        bgra = cv2.cvtColor(frame_array, cv2.COLOR_RGBA2BGRA)
-                    else:
-                        bgra = cv2.cvtColor(frame_array, cv2.COLOR_RGB2BGR)
-                    ok, encoded = cv2.imencode('.png', bgra, [cv2.IMWRITE_PNG_COMPRESSION, 4])
-                    if not ok:
-                        raise RuntimeError(f"Failed to encode PNG for frame {frame_num + 1}")
-                    encoded.tofile(frame_path)
-                    exported_files.append(frame_path)
+                # Handle alpha channel
+                if has_alpha and frame_array.shape[2] != 4:
+                    alpha_channel = np.full((frame_array.shape[0], frame_array.shape[1], 1), 255, dtype=np.uint8)
+                    frame_array = np.concatenate([frame_array, alpha_channel], axis=2)
+                elif not has_alpha and frame_array.shape[2] == 4:
+                    frame_array = frame_array[:, :, :3]
+
+                # Save PNG
+                if has_alpha:
+                    bgra = cv2.cvtColor(frame_array, cv2.COLOR_RGBA2BGRA)
+                else:
+                    bgra = cv2.cvtColor(frame_array, cv2.COLOR_RGB2BGR)
+                ok, encoded = cv2.imencode('.png', bgra, [cv2.IMWRITE_PNG_COMPRESSION, 4])
+                if not ok:
+                    raise RuntimeError(f"Failed to encode PNG for frame {frame_num + 1}")
+                encoded.tofile(frame_path)
+                exported_files.append(frame_path)
                 
                 progress = int((i + 1) / self.export_frame_count * 100)
                 self.progress_updated.emit(progress)

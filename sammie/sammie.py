@@ -409,33 +409,38 @@ class SamManager(core.CallbackMixin):
         last_frame_idx = None
         cancelled = False
 
-        for out_frame_idx, out_obj_ids, out_mask_logits in self.predictor.propagate_in_video(
-                self.inference_state, start_frame_idx=start_frame_idx,
-                max_frame_num_to_track=max_frame_num_to_track, reverse=reverse):
-            for i, out_obj_id in enumerate(out_obj_ids):
-                mask_filename = os.path.join(core.mask_dir, f"{out_frame_idx:05d}", f"{out_obj_id}.png")
-                mask = (out_mask_logits[i] > 0.0).cpu().numpy().squeeze()
-                mask = (mask * 255).astype(np.uint8)
-                os.makedirs(os.path.dirname(mask_filename), exist_ok=True)
-                core.imwrite(mask_filename, mask)
+        try:
+            for out_frame_idx, out_obj_ids, out_mask_logits in self.predictor.propagate_in_video(
+                    self.inference_state, start_frame_idx=start_frame_idx,
+                    max_frame_num_to_track=max_frame_num_to_track, reverse=reverse):
+                for i, out_obj_id in enumerate(out_obj_ids):
+                    mask_filename = os.path.join(core.mask_dir, f"{out_frame_idx:05d}", f"{out_obj_id}.png")
+                    mask = (out_mask_logits[i] > 0.0).cpu().numpy().squeeze()
+                    mask = (mask * 255).astype(np.uint8)
+                    os.makedirs(os.path.dirname(mask_filename), exist_ok=True)
+                    core.imwrite(mask_filename, mask)
 
-            last_frame_idx = out_frame_idx
+                last_frame_idx = out_frame_idx
 
+                if progress_dialog is not None:
+                    frames_processed = abs(out_frame_idx - start_frame_idx) + 1
+                    progress_dialog.setValue(int(frames_processed * 100 / total_frames))
+
+                # Update display at the specified frequency (always update for quick, dialog-less steps)
+                if not show_progress or out_frame_idx % display_update_frequency == 0:
+                    try:
+                        parent_window.frame_slider.setValue(out_frame_idx)
+                    except Exception as e:
+                        print(f"Error updating display: {e}")
+
+                QApplication.processEvents()
+                if progress_dialog is not None and progress_dialog.wasCanceled():
+                    cancelled = True
+                    break
+        except BaseException:
             if progress_dialog is not None:
-                frames_processed = abs(out_frame_idx - start_frame_idx) + 1
-                progress_dialog.setValue(int(frames_processed * 100 / total_frames))
-
-            # Update display at the specified frequency (always update for quick, dialog-less steps)
-            if not show_progress or out_frame_idx % display_update_frequency == 0:
-                try:
-                    parent_window.frame_slider.setValue(out_frame_idx)
-                except Exception as e:
-                    print(f"Error updating display: {e}")
-
-            QApplication.processEvents()
-            if progress_dialog is not None and progress_dialog.wasCanceled():
-                cancelled = True
-                break
+                progress_dialog.close()  # it is modal, so it would block the main window
+            raise
 
         if progress_dialog is not None:
             if cancelled:
