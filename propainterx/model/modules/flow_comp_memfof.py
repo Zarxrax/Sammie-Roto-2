@@ -51,6 +51,8 @@ class MEMFOF_bi(nn.Module):
     does not introduce any approximation into the flows that are actually used.
     """
 
+    MIN_SIZE = 248  # smallest frame width and height that MemFOF can process
+
     def __init__(self, model_name_or_path='egorchistov/optical-flow-MEMFOF-Tartan-T-TSKH', device=None,
                  use_shared_fnet=True):
         super().__init__()
@@ -98,6 +100,12 @@ class MEMFOF_bi(nn.Module):
             # 0..t-1 has a valid 3-frame window centered on it.
             padded = torch.cat([imgs[:1], imgs, imgs[-1:]], dim=0)  # (t+2, c, h, w)
 
+            # MemFOF fails on small frames, as nothing is left of them in its correlation
+            # pyramid. Extend their right and bottom edges; the flow is cropped below.
+            if h < self.MIN_SIZE or w < self.MIN_SIZE:
+                extend = (0, max(0, self.MIN_SIZE - w), 0, max(0, self.MIN_SIZE - h))
+                padded = nn.functional.pad(padded, extend, mode='replicate')
+
             if self.use_shared_fnet:
                 backward_flow, forward_flow = self._forward_shared_fnet(padded, t, iters)
             else:
@@ -106,6 +114,9 @@ class MEMFOF_bi(nn.Module):
                 flow = out['flow'][-1]  # (t, 2, 2, h, w); dim1: [backward, forward]
                 backward_flow = flow[:, 0]  # (t, 2, h, w): flow(k -> k-1)
                 forward_flow = flow[:, 1]   # (t, 2, h, w): flow(k -> k+1)
+
+            backward_flow = backward_flow[..., :h, :w]
+            forward_flow = forward_flow[..., :h, :w]
 
         # gt_flows_forward[:, k]  = flow(k -> k+1)   = forward_flow[k],   k=0..t-2
         # gt_flows_backward[:, k] = flow(k+1 -> k)   = backward_flow[k+1], k=0..t-2

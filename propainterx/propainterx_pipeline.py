@@ -247,6 +247,14 @@ class ProPainterXPipeline:
         once a frame's value is truly final, in the same order the algorithm would have
         produced if the whole clip were buffered and returned at the end.
         """
+        if len(frames) == 1:
+            # There is no optical flow in a single frame: process it as a still clip of two
+            first_only = None
+            if on_frame_done is not None:
+                first_only = lambda idx, frame: on_frame_done(idx, frame) if idx == 0 else None
+            result = self.run(frames * 2, masks * 2, on_progress, first_only, should_cancel)
+            return None if result is None else result[:1]
+
         device = self.device
         use_half = self.use_half
 
