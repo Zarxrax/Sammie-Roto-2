@@ -6,11 +6,12 @@ import torch
 import gc
 from concurrent.futures import ThreadPoolExecutor
 from tqdm import tqdm
-from PySide6.QtWidgets import QProgressDialog, QApplication
+from PySide6.QtWidgets import QProgressDialog, QApplication, QMessageBox
 from PySide6.QtCore import Qt
 from sammie import core
 from sammie.settings_manager import get_settings_manager
 from sammie.model_downloader import ensure_models
+from sammie.gui_widgets import show_message_dialog
 
 class MattingManager(core.CallbackMixin):
     """
@@ -326,23 +327,48 @@ class MatAnyManager(MattingManager):
             )))
             if keyframes:
                 object_keyframes[object_id] = keyframes
-            else:
-                print(f"No frames found for object {object_id} in range {start_frame}-{end_frame}")
-
-        if not object_keyframes:
-            print("No valid keyframes found for any objects in the specified range")
-            return 0
 
         # When combined mode is requested, run a single pass using the union of all
         # object masks loaded in memory — no files are written to disk.
         use_combined = combined and len(object_ids) > 1
+
+        # The combined matte is planned around the objects with points in the range
+        combined_keyframes, left_out = [], {}
+        if use_combined:
+            combined_keyframes, left_out = self._get_combined_keyframes(object_ids, object_keyframes)
+
+        # Objects without points in the range start from one of their tracked masks
+        without_points = [object_id for object_id in object_ids if object_id not in object_keyframes]
+        start_frames = {}
+        if without_points:
+            areas = self._measure_masks(start_frame, end_frame, parent_window)
+            if areas is None:
+                print("Matting cancelled")
+                return 0
+            if use_combined:
+                self._add_objects_without_points(without_points, areas, combined_keyframes, left_out)
+            else:
+                start_frames = self._find_start_frames(without_points, areas)
+                object_keyframes.update({object_id: [frame] for object_id, frame in start_frames.items()})
+            if not object_keyframes and not combined_keyframes:
+                print("No points or masks found for any objects in the specified range")
+                show_message_dialog(parent_window, title="No Masks in Range", type="warning",
+                                    message=f"No object has a point or a mask between frames {start_frame} and "
+                                            f"{end_frame}.\n\nAdd points in this range, or track the objects first.")
+                return 0
+
         if use_combined:
             combine_ids = object_ids
-            earliest_keyframe = min(kf[0] for kf in object_keyframes.values())
             object_ids = [core.COMBINED_OBJECT_ID]
-            object_keyframes = {core.COMBINED_OBJECT_ID: [earliest_keyframe]}
+            object_keyframes = {core.COMBINED_OBJECT_ID: combined_keyframes}
         else:
             combine_ids = None
+
+        if without_points and not self._confirm_start_frames(
+                without_points, start_frames, left_out, start_frame, end_frame,
+                combined_keyframes if use_combined else None, parent_window):
+            print("Matting cancelled")
+            return 0
 
         # Calculate total operations for progress tracking
         total_operations = 0
@@ -367,7 +393,6 @@ class MatAnyManager(MattingManager):
         images = self._collect_image_paths(start_frame, end_frame)
 
         operations_completed = 0
-        failed = False
 
         # Process each object with its keyframes
         for object_id, keyframes in object_keyframes.items():
@@ -384,14 +409,16 @@ class MatAnyManager(MattingManager):
                     start_frame=start_frame, combine_ids=combine_ids
                 )
             except Exception:
-                # e.g. a matte could not be written: close progress UI and let the caller report it
+                # e.g. out of memory, or a matte could not be written: close progress UI and let the caller report it
                 pbar.close()
                 progress_dialog.close()
                 self.propagated = False
                 raise
+            finally:
+                # Between frames the cache is kept, because emptying it costs time
+                core.DeviceManager.clear_cache()
 
-            if not success:
-                failed = not progress_dialog.wasCanceled()
+            if not success:  # cancelled
                 break
 
             # Update operations completed for this object
@@ -415,11 +442,6 @@ class MatAnyManager(MattingManager):
             self.propagated = False
             progress_dialog.close()
             return 0
-        elif failed:
-            print("Matting failed, see the messages above")
-            self.propagated = False
-            progress_dialog.close()
-            return 0
         else:
             progress_dialog.setValue(100)
             if frame_count == frames_to_process:
@@ -429,6 +451,165 @@ class MatAnyManager(MattingManager):
             print("Matting completed")
             self._notify('matting_complete')
             return 1
+
+    def _measure_masks(self, start_frame, end_frame, parent_window):
+        """
+        Measure the masks of every object in the range, after postprocessing, since that is
+        what the model gets.
+
+        Returns {frame: {object_id: area}}, or None if the user cancelled.
+        """
+        areas = {}
+        progress = QProgressDialog("Looking for masks in the range...", "Cancel", start_frame, end_frame + 1, parent_window)
+        progress.setWindowTitle("Please Wait")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()  # right away, so that the main window can't be used meanwhile
+        try:
+            for frame in range(start_frame, end_frame + 1):
+                progress.setValue(frame)
+                QApplication.processEvents()
+                if progress.wasCanceled():
+                    return None
+                masks = core.load_postprocessed_masks_for_frame(frame, self._all_object_ids, return_combined=False)
+                areas[frame] = {object_id: np.count_nonzero(mask) for object_id, mask in masks.items()}
+        finally:
+            progress.close()
+        return areas
+
+    def _find_start_frames(self, object_ids, areas):
+        """
+        Pick the frame with the largest mask of each object, for per-object mattes.
+        Returns {object_id: frame} without the objects that have no mask in the range.
+        """
+        start_frames = {}
+        for object_id in object_ids:
+            best = max(areas, key=lambda frame: areas[frame].get(object_id, 0))
+            if areas[best].get(object_id):
+                start_frames[object_id] = best
+        return start_frames
+
+    @staticmethod
+    def _is_tracked(object_id, frame):
+        """True if the object has a mask file on the frame, even if it is not visible there."""
+        return os.path.exists(os.path.join(core.mask_dir, f"{frame:05d}", core.matte_filename(object_id)))
+
+    def _get_combined_keyframes(self, object_ids, object_keyframes):
+        """
+        Keyframes for a combined matte: the earliest one, plus the first keyframe of every
+        object that isn't visible yet on the ones before it. The union mask replaces the
+        matte on each keyframe, so a keyframe is only used if no object would be lost there.
+
+        Returns the keyframes and {object_id: reason} with the objects that are left out.
+        """
+        keyframes = []
+        left_out = {}
+        included = set()  # objects that are part of the matte so far
+        for object_id, frames in sorted(object_keyframes.items(), key=lambda item: item[1][0]):
+            frame = frames[0]
+            if object_id in included or frame in keyframes:
+                continue
+            missing = [i for i in sorted(included) if not self._is_tracked(i, frame)]
+            if missing:
+                left_out[object_id] = f"object {missing[0]} has no mask on frame {frame}"
+                print(f"Warning: Object {object_id} is not included in the combined matte, because "
+                      f"{left_out[object_id]}. Track the objects before matting.")
+                continue
+            keyframes.append(frame)
+            included.update(self._visible_objects(frame, object_ids))
+        return keyframes, {i: reason for i, reason in left_out.items() if i not in included}
+
+    def _visible_objects(self, frame, object_ids):
+        masks = core.load_postprocessed_masks_for_frame(frame, object_ids, return_combined=False)
+        return {object_id for object_id, mask in masks.items() if np.any(mask)}
+
+    def _add_objects_without_points(self, object_ids, areas, keyframes, left_out):
+        """
+        Add keyframes to a combined matte for object_ids, which have no points in the range.
+
+        An object is only added if that doesn't remove another one: the objects already in the
+        matte need a mask on the new keyframe, and the new object needs one on the keyframes
+        after it. Of the possible frames, the one with the most objects is used, then the one
+        with the largest masks. Updates keyframes, and left_out with a reason (None if the
+        object has no mask in the range).
+        """
+        included = {i for frame in keyframes for i, area in areas[frame].items() if area}
+        # The objects left out because of the frame of their points get another chance
+        remaining = [object_id for object_id in [*object_ids, *left_out] if object_id not in included]
+        while remaining:
+            best = None  # (score, frame, objects)
+            for frame, frame_areas in areas.items():
+                objects = [i for i in remaining if frame_areas.get(i)
+                           and all(self._is_tracked(i, later) for later in keyframes if later > frame)]
+                if not objects or not all(self._is_tracked(i, frame) for i in included):
+                    continue
+                score = (sum(area > 0 for area in frame_areas.values()), sum(frame_areas.values()))
+                if best is None or score > best[0]:
+                    best = (score, frame, objects)
+            if best is None:
+                break
+            keyframes.append(best[1])
+            keyframes.sort()
+            included.update(best[2])
+            remaining = [object_id for object_id in remaining if object_id not in included]
+            for object_id in best[2]:
+                left_out.pop(object_id, None)
+
+        for object_id in remaining:
+            frame = max(areas, key=lambda frame: areas[frame].get(object_id, 0))
+            if not areas[frame].get(object_id):
+                left_out[object_id] = None
+                continue
+            missing = [i for i in sorted(included) if not self._is_tracked(i, frame)]
+            if missing:
+                left_out[object_id] = f"object {missing[0]} has no mask on frame {frame}"
+            else:
+                later = next(k for k in keyframes if k > frame and not self._is_tracked(object_id, k))
+                left_out[object_id] = f"it has no mask on frame {later}"
+            print(f"Warning: Object {object_id} is not included in the combined matte, because "
+                  f"{left_out[object_id]}. Track the objects before matting.")
+
+    def _confirm_start_frames(self, object_ids, start_frames, left_out, start_frame, end_frame, combined_keyframes,
+                              parent_window):
+        """
+        Warn that object_ids have no points in the range, and say which ones will be part of the
+        matte and the frames it will start from. Returns True if the user wants to continue.
+        """
+        def left_out_text(object_id):
+            return f"Object {object_id}: it will be left out, because {left_out[object_id]}"
+
+        lines = []
+        for object_id in object_ids:
+            if left_out.get(object_id):
+                lines.append(left_out_text(object_id))
+            elif object_id in left_out or (combined_keyframes is None and object_id not in start_frames):
+                lines.append(f"Object {object_id}: no mask in this range, it will be left out")
+            elif combined_keyframes is None:
+                lines.append(f"Object {object_id}: matting will start from its mask on frame {start_frames[object_id]}")
+            else:
+                lines.append(f"Object {object_id}: it will be included, using its mask")
+        others = [object_id for object_id in left_out if object_id not in object_ids]
+        if others:
+            lines.append("\nThese objects have points in the range, but can't be combined with the others:\n")
+            lines.extend(left_out_text(object_id) for object_id in others)
+        if combined_keyframes is not None:
+            frames = ", ".join(str(frame) for frame in combined_keyframes)
+            lines.append(f"\nThe combined matte will use the masks on frame{'s' if len(combined_keyframes) > 1 else ''} {frames}.")
+
+        advice = "For better results, cancel and add points on a frame where each object is clearly visible."
+        if any(left_out.values()):
+            advice = "To include every object, cancel and track all of them through the whole range first."
+
+        msg_box = QMessageBox(parent_window)
+        msg_box.setIcon(QMessageBox.Icon.Warning)
+        msg_box.setWindowTitle("No Points in Range")
+        msg_box.setText(f"These objects have no points between frames {start_frame} and {end_frame}:\n\n"
+                        + "\n".join(lines) + "\n\n" + advice)
+        continue_button = msg_box.addButton("Continue", QMessageBox.ButtonRole.AcceptRole)
+        cancel_button = msg_box.addButton(QMessageBox.StandardButton.Cancel)
+        msg_box.setDefaultButton(cancel_button)
+        msg_box.exec()
+        return msg_box.clickedButton() is continue_button
 
     def _process_object_with_keyframes(self, images, object_id, keyframes, frame_count, device, progress_dialog,
                                        operations_completed, total_operations, pbar, parent_window, start_frame=0,
@@ -452,7 +633,7 @@ class MatAnyManager(MattingManager):
                          loading a single object mask from disk
 
         Returns:
-            bool: True if successful, False if cancelled or failed
+            bool: True if successful, False if cancelled. Raises an exception on failure.
         """
         first_keyframe = keyframes[0]
 
@@ -464,7 +645,7 @@ class MatAnyManager(MattingManager):
         mask, original_size = self._load_mask_for_matting(object_id, first_keyframe, device,
                                                           combine_ids=combine_ids)
         if mask is None:
-            return False
+            raise RuntimeError(f"There is no mask for {core.object_label(object_id)} on frame {first_keyframe}.")
 
         # Special case for single frame
         if len(images) == 1:
@@ -489,12 +670,16 @@ class MatAnyManager(MattingManager):
 
             current_keyframe = keyframes[i]
 
+            if combine_ids and i > 0:
+                # A new object appears here. In the memory of the previous frames its area
+                # is background, which would remove it from the matte again.
+                self.processor = self._new_processor()
+
             # Load mask for current keyframe (refresh for each segment)
             mask, original_size = self._load_mask_for_matting(object_id, current_keyframe, device,
                                                               combine_ids=combine_ids)
             if mask is None:
-                pbar.write(f"Failed to load mask for {core.object_label(object_id)} at keyframe {current_keyframe}")
-                return False
+                raise RuntimeError(f"There is no mask for {core.object_label(object_id)} on frame {current_keyframe}.")
 
             # Determine end frame for this segment
             if i == len(keyframes) - 1:
@@ -534,9 +719,7 @@ class MatAnyManager(MattingManager):
 
         except Exception as e:
             pbar.write(f"Error processing single frame: {e}")
-            if isinstance(e, OSError):
-                raise
-            return False
+            raise
 
     def _process_forward(self, images, mask, object_id, start_frame, original_size, device, progress_dialog,
                          operations_completed, total_operations, parent_window, end_frame=None, pbar=None,
@@ -560,7 +743,7 @@ class MatAnyManager(MattingManager):
             start_frame_offset: Offset for mapping array indices to absolute frame numbers
 
         Returns:
-            bool: True if successful, False if cancelled or failed
+            bool: True if successful, False if cancelled. Raises an exception on failure.
         """
         if end_frame is None:
             end_frame = start_frame + len(images)
@@ -598,7 +781,6 @@ class MatAnyManager(MattingManager):
                 mat_filename = os.path.join(core.matting_dir, f"{frame_number:05d}", core.matte_filename(object_id))
                 os.makedirs(os.path.dirname(mat_filename), exist_ok=True)
                 core.imwrite(mat_filename, mat)
-                core.DeviceManager.clear_cache()
 
                 # Update display at the specified frequency
                 if frame_number % display_update_frequency == 0:
@@ -623,9 +805,7 @@ class MatAnyManager(MattingManager):
         except Exception as e:
             pbar.write(f"Error in forward processing: {e}")
             self._force_display_update(parent_window, last_frame_number)
-            if isinstance(e, OSError):
-                raise
-            return False
+            raise  # e.g. out of memory: the caller tells the user
         finally:
             frames.close()
 
@@ -666,7 +846,6 @@ class MatAnyManager(MattingManager):
                 mat_filename = os.path.join(core.matting_dir, f"{frame_number:05d}", core.matte_filename(object_id))
                 os.makedirs(os.path.dirname(mat_filename), exist_ok=True)
                 core.imwrite(mat_filename, mat)
-                core.DeviceManager.clear_cache()
 
                 # Update display at the specified frequency
                 if frame_number % display_update_frequency == 0:
@@ -691,9 +870,7 @@ class MatAnyManager(MattingManager):
         except Exception as e:
             pbar.write(f"Error in backward processing: {e}")
             self._force_display_update(parent_window, last_frame_number)
-            if isinstance(e, OSError):
-                raise
-            return False
+            raise  # e.g. out of memory: the caller tells the user
         finally:
             frames.close()
 

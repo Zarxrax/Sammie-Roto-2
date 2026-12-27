@@ -105,10 +105,11 @@ class _Progress:
     stage = "loading"
     _last = None
 
-    def __init__(self, *args, **kwargs):
-        pass
+    def __init__(self, text="", cancel_text="", minimum=0, maximum=100, parent=None):
+        self.minimum, self.total = minimum, max(1, maximum - minimum)
 
     def setValue(self, value):
+        value = (value - self.minimum) * 100 // self.total
         if (_Progress.stage, value) != _Progress._last:
             _Progress._last = (_Progress.stage, value)
             _emit("progress", stage=_Progress.stage, percent=max(0, min(int(value), 100)))
@@ -121,16 +122,6 @@ class _Progress:
 
     setWindowTitle = setWindowModality = setAutoClose = setMinimumDuration = _ignore
     setCancelButton = setLabelText = show = close = _ignore
-
-
-class _ProjectProgress(_Progress):
-    """load_project() reports files instead of a percentage."""
-
-    def __init__(self, text, cancel_text, minimum, maximum, parent=None):
-        self.maximum = max(1, maximum)
-
-    def setValue(self, value):
-        super().setValue(value * 100 // self.maximum)
 
 
 class _Window:
@@ -332,7 +323,7 @@ class Job:
         for module in (sammie, matting):
             module.QProgressDialog = _Progress
             module.ensure_models = _ensure_models
-        sammie.show_message_dialog = _show_message
+            module.show_message_dialog = _show_message
         self.core, self.sammie, self.matting = core, sammie, matting
         self.points = core.PointManager()
         self.sam = None
@@ -406,13 +397,10 @@ class Job:
         _stage("loading")
         core, sammie = self.core, self.sammie
         if self.is_project:
-            sammie.QProgressDialog = _ProjectProgress
             try:
                 sammie.load_project(self.job["input"], self.window)
             except (zipfile.BadZipFile, OSError) as e:
                 raise JobError(f"The project could not be opened: {e}") from e
-            finally:
-                sammie.QProgressDialog = _Progress
             self.settings.load_session_settings()
             self.apply_settings()  # over the ones in the project
             os.makedirs(core.frames_dir, exist_ok=True)
@@ -548,12 +536,25 @@ class Job:
             raise JobError("VideoMaMa is not supported on CPU")
         if not manager.load_matting_model(parent_window=self.window):
             raise JobError("The matting model could not be loaded. See the log.")
+        manager._confirm_start_frames = self.accept_start_frames
         _stage("matting")
         combined = self.settings.get_session_setting("matany_combined", False)
         done = manager.run_matting(self.points.points, parent_window=self.window, combined=combined)
         _check_cancelled()
         if not done:
             raise JobError("Matting failed. See the log.")
+
+    def accept_start_frames(self, object_ids, start_frames, left_out, start, end, combined_keyframes, window):
+        """Stands in for the question about the objects without points in the range: go on, with a warning."""
+        used = [i for i in object_ids if i not in left_out and (combined_keyframes is not None or i in start_frames)]
+        missing = sorted({*object_ids, *left_out} - set(used))
+        if used:
+            self.result["warnings"].append(f"No points between frames {start} and {end}, so matting starts "
+                                           f"from the tracked mask, for object(s) {', '.join(map(str, used))}")
+        if missing:
+            self.result["warnings"].append(f"Not matted, because they have no usable mask between frames {start} "
+                                           f"and {end}: object(s) {', '.join(map(str, missing))}")
+        return True
 
     def export(self, start, end):
         import cv2

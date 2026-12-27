@@ -16,7 +16,6 @@ This module contains reusable UI components including:
 
 import os
 import re
-import shutil
 import threading
 import webbrowser
 import requests
@@ -540,7 +539,6 @@ class PointTable(QTableWidget):
 
             # Batch remove all points first
             removed_points = []
-            affected_frames = set()  # Track which frames need mask regeneration
             for row in rows:
                 if row >= self.rowCount():
                     continue
@@ -551,7 +549,6 @@ class PointTable(QTableWidget):
                     continue
             
                 frame = int(frame_item.text())
-                affected_frames.add(frame) # This frame will be regenerated
             
                 # Get object ID from the colored widget
                 object_id = 0
@@ -595,13 +592,10 @@ class PointTable(QTableWidget):
         self.point_selected.emit([])
         
         
-        # Delete masks only for affected frames, then replay points to regenerate them
+        # Delete only the masks the points belonged to, then replay points to regenerate them
         if removed_points and hasattr(self, 'parent_window'):
-            # Delete mask directories for affected frames only
-            for frame in affected_frames:
-                frame_mask_dir = os.path.join(core.mask_dir, f"{frame:05d}")
-                if os.path.exists(frame_mask_dir):
-                    shutil.rmtree(frame_mask_dir)
+            core.remove_masks_of_points(removed_points)
+            self.parent_window._invalidate_deduplication()
 
             # Replay points to regenerate masks for affected frames 
             points = self.parent_window.point_manager.get_all_points()

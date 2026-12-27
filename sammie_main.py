@@ -32,6 +32,7 @@ from sammie.text_search_dialog import TextSearchDialog
 from sammie.settings_dialog import SettingsDialog
 from sammie import render_queue
 from sammie.settings_manager import get_settings_manager, initialize_settings, ApplicationSettings
+from sammie.model_downloader import ensure_models
 
 # Import GUI widgets
 from sammie.gui_widgets import (
@@ -210,7 +211,6 @@ class SegmentationTab(QWidget):
         self.sam_model_combo.addItems(["Base", "Large", "Efficient", "Anime"])
         self.sam_model_combo.setToolTip("Large model is slower but slightly more accurate.\nEfficient model is faster but less accurate.")
         self.sam_model_btn = QPushButton("Load Model")
-        self.sam_model_btn.setEnabled(False) # disabled until video is loaded
 
         model_layout_row.addWidget(self.sam_model_combo)
         model_layout_row.addWidget(self.sam_model_btn)
@@ -1231,21 +1231,27 @@ class MainWindow(QMainWindow):
         progress.setModal(True)
         progress.show()
         QApplication.processEvents()
-        core.DeviceManager.setup_device()
-        self.sam_manager.load_segmentation_model(parent_window=self)
-        QApplication.processEvents()
-        # Load file or resume session
-        if self.initial_file:
-            if os.path.exists(self.initial_file):
-                print(f"Loading file from command line: {self.initial_file}")
-                QApplication.processEvents()
-                self.load_file(self.initial_file)
+        try:
+            core.DeviceManager.setup_device()
+            try:
+                if not self.sam_manager.load_segmentation_model(parent_window=self):
+                    print("No segmentation model is loaded. It will be downloaded when it is needed.")
+            except Exception as e:
+                self._report_model_error(e)
+            QApplication.processEvents()
+            # Load file or resume session
+            if self.initial_file:
+                if os.path.exists(self.initial_file):
+                    print(f"Loading file from command line: {self.initial_file}")
+                    QApplication.processEvents()
+                    self.load_file(self.initial_file)
+                else:
+                    print(f"Error: Command line file not found: {self.initial_file}")
+                    self.resume_prev_session()
             else:
-                print(f"Error: Command line file not found: {self.initial_file}")
                 self.resume_prev_session()
-        else:
-            self.resume_prev_session()
-        progress.close()
+        finally:
+            progress.close()  # it is modal and can't be closed by the user
     
     # ==================== INITIALIZATION ====================
     
@@ -2001,11 +2007,13 @@ class MainWindow(QMainWindow):
             object_id = kwargs.get('object_id')
             if object_id is not None:
                 # Call predictor remove_object
-                self.sam_manager.predictor.remove_object(self.sam_manager.inference_state, object_id)
+                if self.sam_manager.ready:
+                    self.sam_manager.predictor.remove_object(self.sam_manager.inference_state, object_id)
                 self._invalidate_deduplication()
             if len(self.point_manager.points) == 0:
                 # Reset predictor when no points remain
-                self.sam_manager.predictor.reset_state(self.sam_manager.inference_state)
+                if self.sam_manager.ready:
+                    self.sam_manager.predictor.reset_state(self.sam_manager.inference_state)
                 self.sam_manager.propagated = False
                 self.matany_manager.propagated = False
                 self.removal_manager.propagated = False
@@ -2114,6 +2122,8 @@ class MainWindow(QMainWindow):
     
     def add_point_from_click(self, x, y, is_positive):
         """Add point when user clicks image"""
+        if not self._ensure_segmentation_model():
+            return
         current_frame = self.frame_slider.value()
         seg_tab = self.sidebar.segmentation_tab
         
@@ -2264,8 +2274,16 @@ class MainWindow(QMainWindow):
     def load_segmentation_model(self):
         """Load a new SAM model"""
         model = self.segmentation_tab.sam_model_combo.currentText()
-        if model == self.sam_manager.loaded_model_name:
+        previous_model = self.sam_manager.loaded_model_name
+        if model == previous_model:
             print("Model is already loaded")
+            return
+
+        # Download it before the current model is unloaded, so cancelling keeps that one
+        if not ensure_models(model, parent=self):
+            print(f"The {model} model was not downloaded")
+            if previous_model is not None:
+                self.segmentation_tab.sam_model_combo.setCurrentText(previous_model)
             return
 
         progress = QProgressDialog("Loading...", None, 0, 0, self)
@@ -2274,17 +2292,38 @@ class MainWindow(QMainWindow):
         progress.show()
         QApplication.processEvents()
 
-        self.sam_manager.unload_segmentation_model()
-        QApplication.processEvents()
-        if self.sam_manager.load_segmentation_model(model, parent_window=self):
-            self.sam_manager.initialize_predictor()
+        try:
+            self._replace_segmentation_model(model)
             settings_mgr = get_settings_manager()
             settings_mgr.set_session_setting("sam_model", model)
             settings_mgr.set_app_setting("default_sam_model", model)
-        else:
-            print("Failed to load segmentation model")
+        except Exception as e:
+            self._report_model_error(e)
+            if previous_model is not None:
+                self._replace_segmentation_model(previous_model)
+                self.segmentation_tab.sam_model_combo.setCurrentText(previous_model)
+        finally:
+            progress.close()
 
-        progress.close()
+    def _replace_segmentation_model(self, model):
+        """Unload the current SAM model, then load another and prepare it for the current video"""
+        self.sam_manager.unload_segmentation_model()
+        QApplication.processEvents()
+        if self.sam_manager.load_segmentation_model(model, parent_window=self) and core.VideoInfo.total_frames > 0:
+            self.sam_manager.initialize_predictor()
+
+    def _ensure_segmentation_model(self):
+        """Load the selected SAM model if there is none, e.g. because its download was
+        cancelled. Returns True if the model is ready to use."""
+        if self.sam_manager.predictor is None:
+            self.load_segmentation_model()
+        return self.sam_manager.ready
+
+    def _report_model_error(self, error):
+        """Tell the user that the segmentation model could not be loaded"""
+        print(f"Error loading segmentation model: {error}")
+        show_message_dialog(self, title="Error", type="warning",
+                            message=f"The segmentation model could not be loaded:\n\n{error}")
 
     def find_objects_by_text(self):
         """Find objects in the current frame from a description and add the chosen ones"""
@@ -2303,7 +2342,9 @@ class MainWindow(QMainWindow):
 
         frame = self.frame_slider.value()
         image = core.load_base_frame(frame)
-        if image is None or not self.sam_manager.ensure_text_search_available(parent_window=self):
+        if image is None or not self._ensure_segmentation_model():
+            return
+        if not self.sam_manager.ensure_text_search_available(parent_window=self):
             return
 
         progress = QProgressDialog(f'Looking for "{text}"...', None, 0, 0, self)
@@ -2337,7 +2378,7 @@ class MainWindow(QMainWindow):
         """Run object tracking using current points"""
         self.settings_mgr.save_session_settings()
         count = len(self.point_manager.points)
-        if count > 0:
+        if count > 0 and self._ensure_segmentation_model():
             self._invalidate_deduplication()  # tracking rewrites the masks
             self.sam_manager.replay_points(self.point_manager.get_all_points())
             if self.sam_manager.track_objects(parent_window=self) == 0: # if cancelled
@@ -2349,14 +2390,14 @@ class MainWindow(QMainWindow):
             self.settings_mgr.save_session_settings()
         else:
             # If no points, just update display
-            print("Points must be added before tracking")
+            print("Points must be added before tracking" if count == 0 else "Tracking needs a segmentation model")
             self._update_current_frame_display()
     
     def track_forward(self):
         """Track objects forward from the current frame to the out point (or end of video)"""
         self.settings_mgr.save_session_settings()
         count = len(self.point_manager.points)
-        if count > 0:
+        if count > 0 and self._ensure_segmentation_model():
             self._invalidate_deduplication()  # tracking rewrites the masks
             self.sam_manager.replay_points(self.point_manager.get_all_points())
             current_frame = self.frame_slider.value()
@@ -2366,14 +2407,14 @@ class MainWindow(QMainWindow):
             self._update_current_frame_display()
             self.settings_mgr.save_session_settings()
         else:
-            print("Points must be added before tracking")
+            print("Points must be added before tracking" if count == 0 else "Tracking needs a segmentation model")
             self._update_current_frame_display()
 
     def track_backward(self):
         """Track objects backward from the current frame to the in point (or start of video)"""
         self.settings_mgr.save_session_settings()
         count = len(self.point_manager.points)
-        if count > 0:
+        if count > 0 and self._ensure_segmentation_model():
             self._invalidate_deduplication()  # tracking rewrites the masks
             self.sam_manager.replay_points(self.point_manager.get_all_points())
             current_frame = self.frame_slider.value()
@@ -2383,14 +2424,15 @@ class MainWindow(QMainWindow):
             self._update_current_frame_display()
             self.settings_mgr.save_session_settings()
         else:
-            print("Points must be added before tracking")
+            print("Points must be added before tracking" if count == 0 else "Tracking needs a segmentation model")
             self._update_current_frame_display()
 
     def track_one_frame_forward(self):
         """Track objects one frame forward from the current frame"""
         count = len(self.point_manager.points)
-        if count > 0:
+        if count > 0 and self._ensure_segmentation_model():
             self._invalidate_deduplication()  # tracking rewrites the masks
+            self.sam_manager.replay_points_if_needed(self.point_manager.get_all_points())
             current_frame = self.frame_slider.value()
             new_frame = self.sam_manager.track_one_frame_forward(parent_window=self, current_frame=current_frame)
             self.update_tracking_status()
@@ -2399,14 +2441,15 @@ class MainWindow(QMainWindow):
             else:
                 self._update_current_frame_display()
         else:
-            print("Points must be added before tracking")
+            print("Points must be added before tracking" if count == 0 else "Tracking needs a segmentation model")
             self._update_current_frame_display()
 
     def track_one_frame_backward(self):
         """Track objects one frame backward from the current frame"""
         count = len(self.point_manager.points)
-        if count > 0:
+        if count > 0 and self._ensure_segmentation_model():
             self._invalidate_deduplication()  # tracking rewrites the masks
+            self.sam_manager.replay_points_if_needed(self.point_manager.get_all_points())
             current_frame = self.frame_slider.value()
             new_frame = self.sam_manager.track_one_frame_backward(parent_window=self, current_frame=current_frame)
             self.update_tracking_status()
@@ -2415,7 +2458,7 @@ class MainWindow(QMainWindow):
             else:
                 self._update_current_frame_display()
         else:
-            print("Points must be added before tracking")
+            print("Points must be added before tracking" if count == 0 else "Tracking needs a segmentation model")
             self._update_current_frame_display()
 
     def clear_tracking_data(self):
@@ -2937,17 +2980,10 @@ class MainWindow(QMainWindow):
             "*.mp4 *.m4v *.mkv *.mov *.avi *.webm *.png *.jpg *.jpeg *.bmp *.tiff *.gif *.webp *.exr"
         )
         
-        if file_name:  # Only proceed if a file was selected
-            success = self.load_file(file_name)
-            if not success:
+        if file_name:
+            if not self.load_file(file_name):
                 print("Failed to load file or loading was cancelled.")
-                # Reset UI to empty state on failure
-                self.frame_slider.blockSignals(True)
-                self.frame_slider.setRange(0, 0)
-                self.frame_slider.setValue(0)
-                self.frame_slider.blockSignals(False)
-                self.viewer.clear_image()
-    
+
     def handle_dropped_file(self, file_path):
         """Handle file dropped onto the viewer"""
         if not file_path or not os.path.exists(file_path):
@@ -2981,13 +3017,17 @@ class MainWindow(QMainWindow):
 
         self.load_file(file_path)
         
-    def load_file(self, file_path):
-        """Load a file (consolidated method for both menu and command line usage)"""
+    def _start_new_session(self, file_path):
+        """Clear everything that belongs to the current session. Called by the loaders
+        once the new footage is ready, just before it replaces the current session."""
+        self.sam_manager.close_frame_loader()
+
         # Clear all points and propagation data
         self.point_manager.clear_all()
         self.sam_manager.propagated = False
         self._invalidate_deduplication()
         self.matany_manager.propagated = False
+        self.removal_manager.propagated = False
 
         # Create new session
         self.settings_mgr.create_new_session(file_path)
@@ -3003,15 +3043,18 @@ class MainWindow(QMainWindow):
         self.sidebar.tab_widget.setCurrentIndex(0)
         self.clear_markers()
         self._update_dynamic_widgets()
-        
+
+    def load_file(self, file_path):
+        """Load a file (consolidated method for both menu and command line usage).
+        If it can't be loaded or the user cancels, the current session is kept."""
         file_ext = os.path.splitext(file_path)[1].lower()
-        
+        before_replace = lambda: self._start_new_session(file_path)
+
         try:
-            self.sam_manager.close_frame_loader()
             if file_ext in ['.png', '.jpg', '.jpeg', '.bmp', '.tiff', '.gif', '.webp', '.exr']:
-                framecount = sammie.load_image_sequence(file_path, parent_window=self)
+                framecount = sammie.load_image_sequence(file_path, parent_window=self, before_replace=before_replace)
             else:
-                framecount = sammie.load_video(file_path, parent_window=self)
+                framecount = sammie.load_video(file_path, parent_window=self, before_replace=before_replace)
                 
             if framecount and framecount > 0:
                 # Save video info to session
@@ -3077,13 +3120,11 @@ class MainWindow(QMainWindow):
             self.sidebar.segmentation_tab.sam_model_btn.setEnabled(True)
             # Update frame slider range
             self.frame_slider.setRange(0, framecount-1)
-            # Load points if session was loaded
+            # Points of the session. Always set them, so none are left over from the
+            # previous session when a project without points is loaded.
+            self.point_manager.points = (self.settings_mgr.load_points() if session_loaded else None) or []
+            self._refresh_table()
             if session_loaded:
-                points = self.settings_mgr.load_points()
-                if points:
-                    self.point_manager.points = points
-                    self.point_manager._notify('load_all')
-                
                 # Load UI state from session
                 self._load_session_ui_state()
 
@@ -3136,6 +3177,7 @@ class MainWindow(QMainWindow):
 
     def save_project(self):
         """Save project to file"""
+        self._save_current_ui_state()  # includes the tracking / matting / removal status
         self.settings_mgr.save_session_settings()
 
         save_dialog = QFileDialog(self, "Save Project", "")
@@ -3147,7 +3189,11 @@ class MainWindow(QMainWindow):
         if save_dialog.exec_() == QDialog.Accepted:
             file_name = save_dialog.selectedFiles()[0]
             if file_name:
-                success = sammie.save_project(file_name, parent_window=self)
+                try:
+                    success = sammie.save_project(file_name, parent_window=self)
+                except OSError as e:
+                    report_io_error(e, self)
+                    success = False
                 if success:
                     print(f"Saved project to {file_name}")
                 else:
@@ -3157,8 +3203,15 @@ class MainWindow(QMainWindow):
         """Load project from file"""
         file_name, _ = QFileDialog.getOpenFileName(self, "Load Project", "", "Sammie Files (*.sammie)")
         if file_name:
-            self.sam_manager.close_frame_loader()
-            success = sammie.load_project(file_name, parent_window=self)
+            try:
+                success = sammie.load_project(file_name, parent_window=self,
+                                              before_replace=self.sam_manager.close_frame_loader)
+            except Exception as e:
+                print(f"Error loading project {file_name}: {e}")
+                show_message_dialog(self, title="Could Not Load Project",
+                                    message=f"{os.path.basename(file_name)} could not be loaded:\n\n{e}",
+                                    type="critical")
+                success = False
             if success: 
                 print(f"Loaded project from {file_name}")
                 self.settings_mgr.load_session_settings()
@@ -3213,7 +3266,10 @@ class MainWindow(QMainWindow):
         self.sam_manager.deduplicated = settings_mgr.get_session_setting("is_deduplicated", False)
         self.matany_manager.propagated = settings_mgr.get_session_setting("is_matted", False)
         self.removal_manager.propagated = settings_mgr.get_session_setting("is_removed", False)
-        self.update_tracking_status() # also updates deduplication status
+        # Not update_tracking_status(): it deletes the deduplication backup and clears the
+        # matting status when tracking is incomplete, but here they were just restored
+        self.segmentation_tab.update_tracking_status_helper(self.sam_manager.propagated)
+        self.update_deduplicate_status()
         self.update_matting_status()
         self.update_removal_status()
         # Update display
