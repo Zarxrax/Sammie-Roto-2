@@ -7,6 +7,7 @@ import argparse
 import json
 import traceback
 import webbrowser
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime
 from PySide6.QtWidgets import (
@@ -2287,17 +2288,32 @@ class MainWindow(QMainWindow):
         show_message_dialog(self, title="Error", type="warning",
                             message=f"The segmentation model could not be loaded:\n\n{error}")
 
+    @contextmanager
+    def _tracking_errors(self):
+        """Tell the user why tracking stopped (out of memory, full disk or another error)"""
+        try:
+            yield
+            return
+        except OSError as e:
+            traceback.print_exc()
+            self.sam_manager.propagated = False
+            report_io_error(e, self)
+        except Exception as e:
+            traceback.print_exc()
+            self.sam_manager.propagated = False
+            self._report_processing_error(e)
+        core.DeviceManager.clear_cache()
+
     def track_objects(self):
         """Run object tracking using current points"""
         self.settings_mgr.save_session_settings()
         count = len(self.point_manager.points)
         if count > 0 and self._ensure_segmentation_model():
             self._invalidate_deduplication()  # tracking rewrites the masks
-            self.sam_manager.replay_points(self.point_manager.get_all_points())
-            if self.sam_manager.track_objects(parent_window=self) == 0: # if cancelled
+            with self._tracking_errors():
                 self.sam_manager.replay_points(self.point_manager.get_all_points())
-            else: # completed
-                pass
+                if self.sam_manager.track_objects(parent_window=self) == 0: # if cancelled
+                    self.sam_manager.replay_points(self.point_manager.get_all_points())
             self.update_tracking_status()
             self._update_current_frame_display()
             self.settings_mgr.save_session_settings()
@@ -2312,10 +2328,11 @@ class MainWindow(QMainWindow):
         count = len(self.point_manager.points)
         if count > 0 and self._ensure_segmentation_model():
             self._invalidate_deduplication()  # tracking rewrites the masks
-            self.sam_manager.replay_points(self.point_manager.get_all_points())
-            current_frame = self.frame_slider.value()
-            if self.sam_manager.track_forward(parent_window=self, current_frame=current_frame) == 0: # if cancelled
+            with self._tracking_errors():
                 self.sam_manager.replay_points(self.point_manager.get_all_points())
+                current_frame = self.frame_slider.value()
+                if self.sam_manager.track_forward(parent_window=self, current_frame=current_frame) == 0: # if cancelled
+                    self.sam_manager.replay_points(self.point_manager.get_all_points())
             self.update_tracking_status()
             self._update_current_frame_display()
             self.settings_mgr.save_session_settings()
@@ -2329,10 +2346,11 @@ class MainWindow(QMainWindow):
         count = len(self.point_manager.points)
         if count > 0 and self._ensure_segmentation_model():
             self._invalidate_deduplication()  # tracking rewrites the masks
-            self.sam_manager.replay_points(self.point_manager.get_all_points())
-            current_frame = self.frame_slider.value()
-            if self.sam_manager.track_backward(parent_window=self, current_frame=current_frame) == 0: # if cancelled
+            with self._tracking_errors():
                 self.sam_manager.replay_points(self.point_manager.get_all_points())
+                current_frame = self.frame_slider.value()
+                if self.sam_manager.track_backward(parent_window=self, current_frame=current_frame) == 0: # if cancelled
+                    self.sam_manager.replay_points(self.point_manager.get_all_points())
             self.update_tracking_status()
             self._update_current_frame_display()
             self.settings_mgr.save_session_settings()
@@ -2345,9 +2363,10 @@ class MainWindow(QMainWindow):
         count = len(self.point_manager.points)
         if count > 0 and self._ensure_segmentation_model():
             self._invalidate_deduplication()  # tracking rewrites the masks
-            self.sam_manager.replay_points_if_needed(self.point_manager.get_all_points())
-            current_frame = self.frame_slider.value()
-            new_frame = self.sam_manager.track_one_frame_forward(parent_window=self, current_frame=current_frame)
+            current_frame = new_frame = self.frame_slider.value()
+            with self._tracking_errors():
+                self.sam_manager.replay_points_if_needed(self.point_manager.get_all_points())
+                new_frame = self.sam_manager.track_one_frame_forward(parent_window=self, current_frame=current_frame)
             self.update_tracking_status()
             if new_frame != current_frame:
                 self.frame_slider.setValue(new_frame)  # also refreshes the display
@@ -2362,9 +2381,10 @@ class MainWindow(QMainWindow):
         count = len(self.point_manager.points)
         if count > 0 and self._ensure_segmentation_model():
             self._invalidate_deduplication()  # tracking rewrites the masks
-            self.sam_manager.replay_points_if_needed(self.point_manager.get_all_points())
-            current_frame = self.frame_slider.value()
-            new_frame = self.sam_manager.track_one_frame_backward(parent_window=self, current_frame=current_frame)
+            current_frame = new_frame = self.frame_slider.value()
+            with self._tracking_errors():
+                self.sam_manager.replay_points_if_needed(self.point_manager.get_all_points())
+                new_frame = self.sam_manager.track_one_frame_backward(parent_window=self, current_frame=current_frame)
             self.update_tracking_status()
             if new_frame != current_frame:
                 self.frame_slider.setValue(new_frame)  # also refreshes the display
