@@ -795,6 +795,8 @@ def compute_mask_bounding_box(frame_range, object_ids, combine_ids=None, buffer=
             continue
 
         union_mask = apply_mask_postprocessing(union_mask)
+        if not np.any(union_mask):
+            continue  # e.g. Remove Dots removed all of it
 
         # Update frame dimensions from actual mask if VideoInfo isn't populated yet
         h, w = union_mask.shape

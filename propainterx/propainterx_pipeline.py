@@ -220,6 +220,25 @@ class ProPainterXPipeline:
 
     # ------------------------------------------------------------------ main entry
 
+    def _run_single(self, frame, mask, on_progress=None, should_cancel=None):
+        """Inpaint one frame. It has no motion and no other frames to take the background from,
+        so only the transformer stage of run() is needed."""
+        self._report(on_progress, should_cancel, 3, 0, 1)
+        device = self.device
+        dilated = self._dilate_mask(mask, self.MASK_DILATION)[:, :, None]
+        with torch.inference_mode(), torch.autocast(device_type=device.type, dtype=torch.float16, enabled=self.use_half):
+            img = torch.from_numpy(frame).to(device).permute(2, 0, 1).float() / 255 * 2 - 1
+            hole = torch.from_numpy(dilated).to(device).permute(2, 0, 1).float()
+            # Twice, as a still clip: with one frame the model leaves a visible grid pattern
+            imgs = (img * (1 - hole)).expand(1, 2, -1, -1, -1)
+            holes = hole.expand(1, 2, -1, -1, -1)
+            no_flow = img.new_zeros(1, 1, 2, *frame.shape[:2])
+            pred = self.model(imgs, (no_flow, no_flow), holes, holes, 2)[0, 0]
+            pred = ((pred.cpu() + 1) / 2).permute(1, 2, 0).numpy() * 255
+        self._clear_cache()
+        self._report(on_progress, should_cancel, 3, 1, 1)
+        return pred.astype(np.uint8) * dilated + frame * (1 - dilated)
+
     def run(self, frames, masks, on_progress=None, on_frame_done=None, should_cancel=None):
         """
         frames: list of HxWx3 uint8 RGB numpy arrays (already sized/aligned to /8).
@@ -247,6 +266,13 @@ class ProPainterXPipeline:
         once a frame's value is truly final, in the same order the algorithm would have
         produced if the whole clip were buffered and returned at the end.
         """
+        if len(frames) == 1:
+            frame = self._run_single(frames[0], masks[0], on_progress, should_cancel)
+            if on_frame_done is None:
+                return [frame]
+            on_frame_done(0, frame)
+            return None
+
         device = self.device
         use_half = self.use_half
 
