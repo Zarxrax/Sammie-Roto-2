@@ -797,6 +797,14 @@ def _composite_alpha(image, mask):
     return cv2.merge([image[:, :, 0], image[:, :, 1], image[:, :, 2], mask])
 
 
+def _empty_matte(return_numpy):
+    """Matte views without any mask: nothing to export, but show a black image,
+    or the viewer would keep the previous one"""
+    if return_numpy:
+        return None
+    return _convert_to_qpixmap(np.zeros((core.VideoInfo.height, core.VideoInfo.width), np.uint8))
+
+
 def _handle_none_view(frame_number, return_numpy=False):
     """Handle None view"""
     image = core.load_base_frame(frame_number)
@@ -847,7 +855,7 @@ def _handle_segmentation_matte_view(frame_number, view_options, points, return_n
     """Handle Segmentation-Matte view"""
     mask = _get_segmentation_display_mask(frame_number, points, object_id_filter)
     if mask is None:
-        return None
+        return _empty_matte(return_numpy)
 
     mask_3channel = np.stack([mask] * 3, axis=-1)
     mask_3channel = _maybe_antialias_mask(mask_3channel, view_options)
@@ -906,7 +914,7 @@ def _handle_matting_matte_view(frame_number, view_options, points, return_numpy=
     """Handle Matting-Matte view"""
     mask = _get_matting_display_mask(frame_number, points, object_id_filter)
     if mask is None:
-        return None
+        return _empty_matte(return_numpy)
 
     mask_3channel = np.stack([mask] * 3, axis=-1)
 
@@ -961,7 +969,7 @@ def _handle_object_removal_view(frame_number, view_options, points, return_numpy
 
     mask = _get_segmentation_display_mask(frame_number, points, object_id_filter)
     if mask is None:
-        return None
+        return _convert_to_qpixmap(image) if not return_numpy else None
 
     settings_mgr = get_settings_manager()
     grow = settings_mgr.get_session_setting("inpaint_grow", 0)
