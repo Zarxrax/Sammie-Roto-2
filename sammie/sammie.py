@@ -1094,6 +1094,10 @@ def remove_backup_mattes():
 # Video / image I/O
 # .........................................................................................
 
+# cv2.rotate codes by number of counterclockwise quarter turns
+ROTATE_CODES = {1: cv2.ROTATE_90_COUNTERCLOCKWISE, 2: cv2.ROTATE_180, 3: cv2.ROTATE_90_CLOCKWISE}
+
+
 def guess_color_space(width, height):
     """Color space of a video that doesn't specify it. Like most players do, assume BT.709
     for HD and BT.601 for SD (5 = PAL, 6 = NTSC; both have the same color matrix)."""
@@ -1223,7 +1227,7 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
                 # Phones store upright videos sideways, with the rotation as metadata
                 quarter_turns = round(frame.rotation / 90) % 4
                 if quarter_turns:
-                    frame_rgb = np.ascontiguousarray(np.rot90(frame_rgb, quarter_turns))
+                    frame_rgb = cv2.rotate(frame_rgb, ROTATE_CODES[quarter_turns])
                 if frame_count == 0:
                     height, width = frame_rgb.shape[:2]
 
