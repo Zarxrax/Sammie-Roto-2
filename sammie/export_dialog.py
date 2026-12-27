@@ -821,7 +821,7 @@ class ExportDialog(QDialog):
         settings_mgr.set_app_setting('export_use_input_folder', self.use_input_folder_checkbox.isChecked())
         settings_mgr.set_app_setting('export_filename_template', self.filename_template_edit.text())
         settings_mgr.set_app_setting('export_antialias', self.antialias_checkbox.isChecked())
-        settings_mgr.set_app_setting('export_quality', self.quantizer_spin.value())
+        settings_mgr.set_app_setting('export_quantizer', self.quantizer_spin.value())
         settings_mgr.set_app_setting('export_include_original', self.include_original_checkbox.isChecked())
         settings_mgr.set_app_setting('export_multiple', self.export_multiple_checkbox.isChecked())
         settings_mgr.set_app_setting('export_folder_path', self.folder_edit.text())
@@ -861,7 +861,7 @@ class ExportDialog(QDialog):
             settings_mgr.get_app_setting('export_antialias', False)
         )
         self.quantizer_spin.setValue(
-            settings_mgr.get_app_setting('export_quality', 14)
+            settings_mgr.get_app_setting('export_quantizer', 14)
         )
         self.include_original_checkbox.setChecked(
             settings_mgr.get_app_setting('export_include_original', False)
