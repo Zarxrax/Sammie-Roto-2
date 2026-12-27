@@ -2438,6 +2438,10 @@ class MainWindow(QMainWindow):
             show_message_dialog(self, title="Error" , message="VideoMaMa is not supported on CPU. Please use MatAnyone instead.", type="warning")
             return
 
+        if count > 0 and not self.matany_manager.confirm_replacing_mattes(self.point_manager.points, combined, self):
+            print("Matting cancelled")
+            return
+
         # Save current matting settings as the new defaults
         self.settings_mgr.set_app_setting("default_matany_model", matting_model)
         self.settings_mgr.set_app_setting("default_matany_combined", combined)
