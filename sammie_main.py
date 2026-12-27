@@ -1427,17 +1427,19 @@ class MainWindow(QMainWindow):
         self._add_menu_actions(view_menu, view_actions)
         
         # Queue menu
-        self.queue_menu = None
-        if render_queue.is_supported():
-            self.queue_actions = render_queue.QueueActions(self)
-            self.queue_menu = menubar.addMenu("Queue")
-            self._add_menu_actions(self.queue_menu, [
-                ("Add to Queue", self.queue_actions.add_project),
-                ("Start Queue", self.queue_actions.start),
-                ("Queue Status", self.queue_actions.show_status),
-                (None, None),  # Separator
-                ("Queue Settings", self.queue_actions.show_settings),
-            ])
+        self.queue_actions = render_queue.QueueActions(self)
+        self.queue_menu = menubar.addMenu("Queue")
+        self._add_menu_actions(self.queue_menu, [
+            ("Add to Queue", self.queue_actions.add_project),
+            ("Start Queue", self.queue_actions.start),
+            ("Queue Status", self.queue_actions.show_status),
+            (None, None),  # Separator
+            ("Queue Settings", self.queue_actions.show_settings),
+        ])
+        # The machines of a shared folder are always waiting, so there is nothing to start
+        start_action = next(action for action in self.queue_menu.actions() if action.text() == "Start Queue")
+        self.queue_menu.aboutToShow.connect(
+            lambda: start_action.setVisible(not self.queue_actions.is_shared()))
 
         # Help menu
         help_menu = menubar.addMenu("Help")

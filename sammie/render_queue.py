@@ -4,7 +4,8 @@ Queue menu: sends the current project to RotoRenderQueue (https://github.com/c4p
 a separate program that renders a folder of projects with sammie/headless.py.
 
 The queue runs in its own process, so it goes on if this application is closed. All that is known
-about it comes from its --status option.
+about it comes from its --status option. It can also run in other computers, which take the projects
+from a shared folder: that part is in shared_queue.py.
 """
 import json
 import os
@@ -20,12 +21,14 @@ from PySide6.QtCore import QProcess, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
-    QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox, QProgressDialog, QPushButton,
+    QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox, QProgressDialog, QPushButton, QRadioButton,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 )
 
 from sammie import core, sammie
 from sammie.gui_widgets import show_message_dialog
+from sammie.job_folder import JobFolder, JobFolderError
+from sammie.shared_queue import SharedQueueDialog
 
 QUEUE_SCRIPT = os.path.join("roto_render_queue", "main.py")
 STATUS_TIMEOUT = 30  # seconds
@@ -42,8 +45,8 @@ STATUS_TEXT = {
 }
 
 
-def is_supported():
-    """The queue only works on Linux."""
+def can_render_here():
+    """The queue only renders on Linux. The other systems can send projects to a shared folder."""
     return sys.platform.startswith("linux")
 
 
@@ -142,24 +145,45 @@ def free_name(folder, name):
     return f"{name}-{number}"
 
 
+def uses_shared_folder(settings_mgr):
+    return not can_render_here() or settings_mgr.get_app_setting("queue_mode", "local") == "shared"
+
+
 class QueueSettingsDialog(QDialog):
-    """Asks where the queue is."""
+    """Asks where the projects are rendered."""
 
     def __init__(self, settings_mgr, parent=None):
         super().__init__(parent)
         self.settings_mgr = settings_mgr
         self.setWindowTitle("Queue Settings")
-        self.setMinimumWidth(550)
+        self.setMinimumWidth(600)
         layout = QVBoxLayout(self)
         label = QLabel('Projects are rendered by <a href="https://github.com/c4p0/RotoRenderQueue">RotoRenderQueue</a>, '
-                       "a separate program. Choose its folder and the configuration to use.")
+                       "a separate program.")
         label.setWordWrap(True)
         label.setOpenExternalLinks(True)
         layout.addWidget(label)
-        form = QFormLayout()
+
+        self.local_button = QRadioButton("Render on this computer")
+        self.local_panel = QWidget()
+        form = QFormLayout(self.local_panel)
         self.folder_edit = self._add_path(form, "RotoRenderQueue folder:", "queue_folder", self._browse_folder)
         self.config_edit = self._add_path(form, "Configuration file:", "queue_config", self._browse_config)
-        layout.addLayout(form)
+        self.shared_button = QRadioButton("Send to the render machines of a shared folder")
+        self.shared_panel = QWidget()
+        form = QFormLayout(self.shared_panel)
+        self.shared_edit = self._add_path(form, "Shared folder:", "queue_shared_folder", self._browse_shared)
+        for button, panel in ((self.local_button, self.local_panel), (self.shared_button, self.shared_panel)):
+            button.toggled.connect(panel.setEnabled)
+            panel.setEnabled(False)
+            layout.addWidget(button)
+            layout.addWidget(panel)
+        if not can_render_here():
+            self.local_button.hide()
+            self.local_panel.hide()
+        shared = uses_shared_folder(settings_mgr)
+        (self.shared_button if shared else self.local_button).setChecked(True)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -192,7 +216,38 @@ class QueueSettingsDialog(QDialog):
         if path:
             self.config_edit.setText(path)
 
+    def _browse_shared(self):
+        folder = QFileDialog.getExistingDirectory(self, "Shared Folder", self.shared_edit.text())
+        if folder:
+            self.shared_edit.setText(folder)
+
     def accept(self):
+        if self.shared_button.isChecked():
+            self._accept_shared()
+        else:
+            self._accept_local()
+
+    def _accept_shared(self):
+        path = self.shared_edit.text().strip()
+        try:
+            if not os.path.isabs(path):
+                raise JobFolderError("Choose the shared folder.")
+            # An empty folder may also be a network folder that is not connected, so it is asked
+            create = os.path.isdir(path) and not os.listdir(path)
+            if create and QMessageBox.question(
+                    self, "Queue Settings", f"This folder is empty:\n{path}\n\nPrepare it to receive render jobs? "
+                    "If the queue was already in use, the network folder may not be connected.") != QMessageBox.Yes:
+                return
+            JobFolder(path, create=create)
+        except (JobFolderError, OSError) as e:
+            show_message_dialog(self, title="Queue Settings", message=str(e), type="warning")
+            return
+        self.settings_mgr.set_app_setting("queue_mode", "shared")
+        self.settings_mgr.set_app_setting("queue_shared_folder", path)
+        self.settings_mgr.save_app_settings()
+        super().accept()
+
+    def _accept_local(self):
         folder, config = self.folder_edit.text().strip(), self.config_edit.text().strip()
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
@@ -206,6 +261,7 @@ class QueueSettingsDialog(QDialog):
         if error:
             show_message_dialog(self, title="Queue Settings", message=error, type="warning")
             return
+        self.settings_mgr.set_app_setting("queue_mode", "local")
         self.settings_mgr.set_app_setting("queue_folder", folder)
         self.settings_mgr.set_app_setting("queue_config", config)
         self.settings_mgr.save_app_settings()
@@ -346,6 +402,7 @@ class QueueActions:
     def __init__(self, window):
         self.window = window
         self.dialog = None
+        self.shared_dialog = None
         self.process = None  # kept only so that Python collects it when it ends
 
     # ---- Menu entries ----
@@ -358,6 +415,11 @@ class QueueActions:
         if not any(point["positive"] for point in window.point_manager.get_all_points()):
             self._message("Add to Queue", "Add points on the Segmentation tab to select the objects first.", "warning")
             return
+        if not self._is_configured():
+            return
+        if self.is_shared():
+            self._send_project()
+            return
         client, status = self._connect("Add to Queue")
         if client is None:
             return
@@ -369,9 +431,6 @@ class QueueActions:
         if path is None:
             return
 
-        window._save_current_ui_state()
-        window.settings_mgr.save_points(window.point_manager.get_all_points())
-        window.settings_mgr.save_session_settings()
         if not self._save(path):
             return
         name = os.path.basename(path)
@@ -390,7 +449,43 @@ class QueueActions:
             else " Use Start Queue to render it."), "info")
         self._refresh_dialog()
 
+    def _send_project(self):
+        """Leave the project in the shared folder."""
+        folder = self._open_shared("Add to Queue")
+        if folder is None:
+            return
+        settings = self.window.settings_mgr
+        proposed = project_name(settings.get_session_setting("video_file_path", ""))
+        text, accepted = QInputDialog.getText(self.window, "Add to Queue", "Name of the clip:", text=proposed)
+        if not accepted:
+            return
+        name = project_name(f"{text.strip()}.sammie")
+        side = min(core.VideoInfo.width, core.VideoInfo.height)
+        job = None
+        try:
+            job = folder.begin(name)
+            if not self._save_project(str(job / f"{name}.sammie")):
+                return
+            limit = settings.get_session_setting("matany_res", 1080)
+            folder.submit(job, name, f"{name}.sammie", needs={
+                "model": settings.get_session_setting("matany_model", ""),
+                "resolution": min(side, limit) if limit > 0 else side,
+            })
+        except OSError as e:
+            self._message("Add to Queue", f"The project could not be sent:\n{e}", "error")
+            return
+        finally:
+            if job is not None:
+                folder.discard(job)  # it does nothing once it is sent
+        print(f"Sent {name} to the render queue")
+        self.show_status()
+
     def start(self):
+        if not self._is_configured():
+            return
+        if self.is_shared():
+            self.show_status()
+            return
         client, status = self._connect("Start Queue")
         if client is None:
             return
@@ -427,6 +522,18 @@ class QueueActions:
         self.show_status()
 
     def show_status(self):
+        if not self._is_configured():
+            return
+        if self.is_shared():
+            folder = self._open_shared("Queue Status")
+            if folder is not None:
+                if self.shared_dialog is not None and self.shared_dialog.folder.root != folder.root:
+                    self.shared_dialog.close()
+                    self.shared_dialog = None
+                if self.shared_dialog is None:
+                    self.shared_dialog = SharedQueueDialog(folder, self.window)
+                self._raise(self.shared_dialog)
+            return
         client, status = self._connect("Queue Status")
         if client is None:
             return
@@ -434,23 +541,47 @@ class QueueActions:
             self.dialog = QueueStatusDialog(client, self.window)
         self.dialog.client = client
         self.dialog.show_status(status)
-        self.dialog.show()
-        self.dialog.raise_()
-        self.dialog.activateWindow()
+        self._raise(self.dialog)
 
     def show_settings(self):
         return QueueSettingsDialog(self.window.settings_mgr, self.window).exec() == QDialog.Accepted
 
     # ---- Helpers ----
 
+    def is_shared(self):
+        return uses_shared_folder(self.window.settings_mgr)
+
+    def _is_configured(self):
+        """Asks for the settings the first time. Returns False if they were not given."""
+        key = "queue_shared_folder" if self.is_shared() else "queue_folder"
+        return bool(self.window.settings_mgr.get_app_setting(key, "")) or self.show_settings()
+
+    @staticmethod
+    def _raise(dialog):
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        dialog.refresh()
+
+    def _open_shared(self, title):
+        """The shared folder, or None if it cannot be used."""
+        settings = self.window.settings_mgr
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            return JobFolder(settings.get_app_setting("queue_shared_folder", ""))
+        except JobFolderError as e:
+            error = str(e)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._message(title, f"{error}\n\nIs the network folder connected? It is chosen in Queue Settings.", "error")
+        return None
+
     def _message(self, title, text, kind):
         show_message_dialog(self.window, title=title, message=text, type=kind)
 
     def _connect(self, title):
-        """Returns the client and its status, asking for the settings the first time, or (None, None)."""
+        """Returns the client and its status, or (None, None) if the queue cannot be used."""
         settings = self.window.settings_mgr
-        if not settings.get_app_setting("queue_folder", "") and not self.show_settings():
-            return None, None
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             client = QueueClient(settings.get_app_setting("queue_folder", ""), settings.get_app_setting("queue_config", ""))
@@ -500,15 +631,8 @@ class QueueActions:
         # The queue ignores this name, so it never finds a project that is not complete
         partial = os.path.join(folder, f".{name}.partial")
         try:
-            needed = sum(os.path.getsize(os.path.join(root, file))
-                         for root, _, files in os.walk(core.temp_dir) for file in files)
-            free = shutil.disk_usage(folder).free
-            if needed > free:
-                self._message("Add to Queue", f"There is not enough space in\n{folder}\n\n"
-                              f"The project needs {needed / 1e9:.1f} GB and there are {free / 1e9:.1f} GB free.", "error")
+            if not self._save_project(partial):
                 return False
-            if not sammie.save_project(partial, parent_window=self.window):
-                return False  # cancelled
             os.replace(partial, path)
             return True
         except OSError as e:
@@ -517,3 +641,19 @@ class QueueActions:
         finally:
             if os.path.lexists(partial):
                 os.remove(partial)
+
+    def _save_project(self, path):
+        """Save the current project as it is now. Returns False if it was cancelled or does not fit."""
+        window = self.window
+        window._save_current_ui_state()
+        window.settings_mgr.save_points(window.point_manager.get_all_points())
+        window.settings_mgr.save_session_settings()
+        folder = os.path.dirname(path)
+        needed = sum(os.path.getsize(os.path.join(root, file))
+                     for root, _, files in os.walk(core.temp_dir) for file in files)
+        free = shutil.disk_usage(folder).free
+        if needed > free:
+            self._message("Add to Queue", f"There is not enough space in\n{folder}\n\n"
+                          f"The project needs {needed / 1e9:.1f} GB and there are {free / 1e9:.1f} GB free.", "error")
+            return False
+        return bool(sammie.save_project(path, parent_window=window))

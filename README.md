@@ -56,12 +56,14 @@ Answer yes to text search in the installer. To add it later, run the installer a
 
 `python -m sammie.select_points job.json` opens the interface to add the points of several clips, one after another, so that other programs can use them. It has its own session too. See the start of [sammie/select_points.py](sammie/select_points.py).
 
-### Render queue (optional, Linux)
+### Render queue (optional)
 The **Queue** menu sends projects to [RotoRenderQueue](https://github.com/c4p0/RotoRenderQueue), a separate program that renders them one after another. The first time, choose its folder and its configuration file.
 
 - **Add to Queue** saves the current project, with its points and settings, in the input folder of the queue.
 - **Start Queue** renders the projects in the background, even if you close Sammie-Roto. The clips that are already finished are skipped.
 - **Queue Status** shows how each clip is going, and lets you stop the queue or open the output folder.
+
+Rendering on the same computer needs Linux. On any system, **Queue Settings** can also send the projects to a shared folder, where one or more [render machines](https://github.com/c4p0/RotoRenderQueue#several-computers) take them. **Queue Status** then shows the clips of all the stations.
 
 ### Uninstall
 If you want to remove the application, simply delete the Sammie-Roto folder. Shortcuts on your desktop or elsewhere can also be deleted.

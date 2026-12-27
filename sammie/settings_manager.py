@@ -82,6 +82,8 @@ class ApplicationSettings:
     export_folder_path: str = ""
 
     # Render queue
+    queue_mode: str = "local"  # or "shared"
+    queue_shared_folder: str = ""
     queue_folder: str = ""
     queue_config: str = ""
 
