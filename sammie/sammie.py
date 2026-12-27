@@ -1099,6 +1099,18 @@ def remove_backup_mattes():
 # Video / image I/O
 # .........................................................................................
 
+# cv2.rotate codes by number of counterclockwise quarter turns
+ROTATE_CODES = {1: cv2.ROTATE_90_COUNTERCLOCKWISE, 2: cv2.ROTATE_180, 3: cv2.ROTATE_90_CLOCKWISE}
+
+
+def guess_color_space(width, height):
+    """Color space of a video that doesn't specify it. Like most players do, assume BT.709
+    for HD and BT.601 for SD (5 = PAL, 6 = NTSC; both have the same color matrix)."""
+    if width >= 1280 or height > 576:
+        return 1
+    return 5 if height == 576 else 6
+
+
 def _create_staging_dir():
     """Create an empty folder next to temp_dir where a new session is prepared.
     The current session stays untouched until _replace_session() is called."""
@@ -1169,6 +1181,9 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
     # frames may be None for some containers (e.g. MKV), fall back to counting
     total_frames = stream.frames or 0
     src_cs = int(stream.codec_context.colorspace)  # 1=BT.709, 5=BT.601 etc.
+    if src_cs == 2:  # unspecified
+        src_cs = guess_color_space(width, height)
+        print(f"The video does not specify its color space, using {'BT.709' if src_cs == 1 else 'BT.601'}")
     src_range = int(stream.codec_context.color_range)  # 1=limited, 2=full
 
     frame_count = 0
@@ -1213,6 +1228,13 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
                     src_color_range=src_range,
                     dst_color_range=2,  # always output full range for PNG
                 ).to_ndarray()
+
+                # Phones store upright videos sideways, with the rotation as metadata
+                quarter_turns = round(frame.rotation / 90) % 4
+                if quarter_turns:
+                    frame_rgb = cv2.rotate(frame_rgb, ROTATE_CODES[quarter_turns])
+                if frame_count == 0:
+                    height, width = frame_rgb.shape[:2]
 
                 # cv2.imwrite expects BGR
                 frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
@@ -1540,6 +1562,7 @@ def _load_images(files_to_load, sequence_base_name, parent_window, staging_dir, 
     _replace_session(staging_dir, before_replace)
     core.VideoInfo.height, core.VideoInfo.width = first_image.shape[:2]
     core.VideoInfo.fps = 24.0
+    core.VideoInfo.color_space = 1  # don't keep the one of a previous video
     core.VideoInfo.total_frames = len(files_to_load)
 
     # Remember the source numbering so sequence exports can start from the same frame number
@@ -1578,6 +1601,7 @@ def restore_video_info():
         core.VideoInfo.width = width
         core.VideoInfo.height = height
         core.VideoInfo.fps = 24
+        core.VideoInfo.color_space = 1
         extension = core.get_frame_extension()
         core.VideoInfo.total_frames = len([f for f in os.listdir(core.frames_dir) if f.endswith(f".{extension}")])
 
@@ -1587,6 +1611,7 @@ def restore_video_info():
             session_height = settings_mgr.get_session_setting("video_height", 0)
             session_fps = settings_mgr.get_session_setting("video_fps", 0)
             session_frames = settings_mgr.get_session_setting("total_frames", 0)
+            core.VideoInfo.color_space = settings_mgr.get_session_setting("color_space", 1)
 
             if session_width > 0 and session_height > 0:
                 core.VideoInfo.width = session_width

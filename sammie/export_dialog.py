@@ -33,8 +33,12 @@ class ExportPathManager:
         
         # Get in/out points
         total_frames = VideoInfo.total_frames
-        in_point = self.settings_mgr.get_session_setting("in_point", 0)
-        out_point = self.settings_mgr.get_session_setting("out_point", total_frames - 1)
+        in_point = self.settings_mgr.get_session_setting("in_point", None)
+        out_point = self.settings_mgr.get_session_setting("out_point", None)
+        if in_point is None:
+            in_point = 0
+        if out_point is None:
+            out_point = total_frames - 1
         
         # Get timestamp
         now = datetime.datetime.now()
