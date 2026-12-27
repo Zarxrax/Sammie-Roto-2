@@ -679,8 +679,9 @@ class Job:
                             break
                     if image is None:
                         continue  # some files report more frames than they have
-                    core.imwrite(os.path.join(core.frames_dir, f"{len(frames):05d}.png"),
-                                 self.sammie.video_frame_to_bgr(image, stream))
+                    image = self.sammie.video_frame_to_bgr(image, stream)
+                    self.video_size = (image.shape[1], image.shape[0])  # it may be rotated
+                    core.imwrite(os.path.join(core.frames_dir, f"{len(frames):05d}.png"), image)
                     frames.append((len(frames), target))
         except (av.error.FFmpegError, OSError) as e:
             raise JobError(f"The video could not be read: {e}") from e

@@ -256,7 +256,10 @@ class SettingsManager:
     # ==================== SESSION SETTINGS ====================
     
     def load_session_settings(self) -> bool:
-        """Load session settings from temp directory"""
+        """Load session settings from temp directory.
+        Settings missing from the file (older projects) get their default value."""
+        # Start clean, or they would keep the value of the session that was open before
+        self.session_settings = SessionSettings()
         try:
             if os.path.exists(self.session_settings_file):
                 with open(self.session_settings_file, 'r') as f:

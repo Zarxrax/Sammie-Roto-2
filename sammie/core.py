@@ -215,10 +215,13 @@ class PointManager(CallbackMixin):
         self.points = []
 
     def _notify(self, action, **kwargs):
-        """Notify callbacks of changes (overrides CallbackMixin to keep this class's distinct log prefix)"""
+        """Notify callbacks of changes. Disk errors are raised, so that the user sees them
+        instead of being left with masks that don't match the points."""
         for callback in self.callbacks:
             try:
                 callback(action, **kwargs)
+            except OSError:
+                raise
             except Exception as e:
                 print(f"Point callback error: {e}")
 
@@ -228,9 +231,9 @@ class PointManager(CallbackMixin):
         if box is not None:
             point['box'] = list(box)
         self.points.append(point)
-        self._notify('add', point=point)
         settings_mgr = get_settings_manager()
         settings_mgr.save_points(self.points)
+        self._notify('add', point=point)
         return point
 
     def remove_point(self, frame, object_id, x, y):

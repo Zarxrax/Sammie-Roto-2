@@ -448,33 +448,38 @@ class SamManager(core.CallbackMixin):
         last_frame_idx = None
         cancelled = False
 
-        for out_frame_idx, out_obj_ids, out_mask_logits in self.predictor.propagate_in_video(
-                self.inference_state, start_frame_idx=start_frame_idx,
-                max_frame_num_to_track=max_frame_num_to_track, reverse=reverse):
-            for i, out_obj_id in enumerate(out_obj_ids):
-                mask_filename = os.path.join(core.mask_dir, f"{out_frame_idx:05d}", f"{out_obj_id}.png")
-                mask = (out_mask_logits[i] > 0.0).cpu().numpy().squeeze()
-                mask = (mask * 255).astype(np.uint8)
-                os.makedirs(os.path.dirname(mask_filename), exist_ok=True)
-                core.imwrite(mask_filename, mask)
+        try:
+            for out_frame_idx, out_obj_ids, out_mask_logits in self.predictor.propagate_in_video(
+                    self.inference_state, start_frame_idx=start_frame_idx,
+                    max_frame_num_to_track=max_frame_num_to_track, reverse=reverse):
+                for i, out_obj_id in enumerate(out_obj_ids):
+                    mask_filename = os.path.join(core.mask_dir, f"{out_frame_idx:05d}", f"{out_obj_id}.png")
+                    mask = (out_mask_logits[i] > 0.0).cpu().numpy().squeeze()
+                    mask = (mask * 255).astype(np.uint8)
+                    os.makedirs(os.path.dirname(mask_filename), exist_ok=True)
+                    core.imwrite(mask_filename, mask)
 
-            last_frame_idx = out_frame_idx
+                last_frame_idx = out_frame_idx
 
+                if progress_dialog is not None:
+                    frames_processed = abs(out_frame_idx - start_frame_idx) + 1
+                    progress_dialog.setValue(int(frames_processed * 100 / total_frames))
+
+                # Update display at the specified frequency (always update for quick, dialog-less steps)
+                if not show_progress or out_frame_idx % display_update_frequency == 0:
+                    try:
+                        parent_window.frame_slider.setValue(out_frame_idx)
+                    except Exception as e:
+                        print(f"Error updating display: {e}")
+
+                QApplication.processEvents()
+                if progress_dialog is not None and progress_dialog.wasCanceled():
+                    cancelled = True
+                    break
+        except BaseException:
             if progress_dialog is not None:
-                frames_processed = abs(out_frame_idx - start_frame_idx) + 1
-                progress_dialog.setValue(int(frames_processed * 100 / total_frames))
-
-            # Update display at the specified frequency (always update for quick, dialog-less steps)
-            if not show_progress or out_frame_idx % display_update_frequency == 0:
-                try:
-                    parent_window.frame_slider.setValue(out_frame_idx)
-                except Exception as e:
-                    print(f"Error updating display: {e}")
-
-            QApplication.processEvents()
-            if progress_dialog is not None and progress_dialog.wasCanceled():
-                cancelled = True
-                break
+                progress_dialog.close()  # it is modal, so it would block the main window
+            raise
 
         if progress_dialog is not None:
             if cancelled:
@@ -836,6 +841,14 @@ def _composite_alpha(image, mask):
     return cv2.merge([image[:, :, 0], image[:, :, 1], image[:, :, 2], mask])
 
 
+def _empty_matte(return_numpy):
+    """Matte views without any mask: nothing to export, but show a black image,
+    or the viewer would keep the previous one"""
+    if return_numpy:
+        return None
+    return _convert_to_qpixmap(np.zeros((core.VideoInfo.height, core.VideoInfo.width), np.uint8))
+
+
 def _handle_none_view(frame_number, return_numpy=False):
     """Handle None view"""
     image = core.load_base_frame(frame_number)
@@ -886,7 +899,7 @@ def _handle_segmentation_matte_view(frame_number, view_options, points, return_n
     """Handle Segmentation-Matte view"""
     mask = _get_segmentation_display_mask(frame_number, points, object_id_filter)
     if mask is None:
-        return None
+        return _empty_matte(return_numpy)
 
     mask_3channel = np.stack([mask] * 3, axis=-1)
     mask_3channel = _maybe_antialias_mask(mask_3channel, view_options)
@@ -945,7 +958,7 @@ def _handle_matting_matte_view(frame_number, view_options, points, return_numpy=
     """Handle Matting-Matte view"""
     mask = _get_matting_display_mask(frame_number, points, object_id_filter)
     if mask is None:
-        return None
+        return _empty_matte(return_numpy)
 
     mask_3channel = np.stack([mask] * 3, axis=-1)
 
@@ -1000,7 +1013,7 @@ def _handle_object_removal_view(frame_number, view_options, points, return_numpy
 
     mask = _get_segmentation_display_mask(frame_number, points, object_id_filter)
     if mask is None:
-        return None
+        return _convert_to_qpixmap(image) if not return_numpy else None
 
     settings_mgr = get_settings_manager()
     grow = settings_mgr.get_session_setting("inpaint_grow", 0)
@@ -1133,15 +1146,38 @@ def remove_backup_mattes():
 # Video / image I/O
 # .........................................................................................
 
+# cv2.rotate codes by number of counterclockwise quarter turns
+ROTATE_CODES = {1: cv2.ROTATE_90_COUNTERCLOCKWISE, 2: cv2.ROTATE_180, 3: cv2.ROTATE_90_CLOCKWISE}
+
+
+def guess_color_space(width, height):
+    """Color space of a video that doesn't specify it. Like most players do, assume BT.709
+    for HD and BT.601 for SD (5 = PAL, 6 = NTSC; both have the same color matrix)."""
+    if width >= 1280 or height > 576:
+        return 1
+    return 5 if height == 576 else 6
+
+
+def get_color_space(stream):
+    """Color space number of a video stream (1=BT.709, 5=BT.601 etc.), guessed if unspecified"""
+    color_space = int(stream.codec_context.colorspace)
+    return guess_color_space(stream.width, stream.height) if color_space == 2 else color_space
+
+
 def video_frame_to_bgr(frame, stream):
-    """Decoded PyAV frame as a full range BT.709 BGR image, for cv2.imwrite"""
+    """Decoded PyAV frame as an upright, full range BT.709 BGR image, for cv2.imwrite"""
     frame_rgb = frame.reformat(
         format="rgb24",
-        src_colorspace=int(stream.codec_context.colorspace),
+        src_colorspace=get_color_space(stream),
         dst_colorspace=1,   # always output BT.709
         src_color_range=int(stream.codec_context.color_range),  # 1=limited, 2=full
         dst_color_range=2,  # always output full range for PNG
     ).to_ndarray()
+
+    # Phones store upright videos sideways, with the rotation as metadata
+    quarter_turns = round(frame.rotation / 90) % 4
+    if quarter_turns:
+        frame_rgb = cv2.rotate(frame_rgb, ROTATE_CODES[quarter_turns])
     return cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
 
 
@@ -1215,6 +1251,9 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
     # frames may be None for some containers (e.g. MKV), fall back to counting
     total_frames = stream.frames or 0
     src_cs = int(stream.codec_context.colorspace)  # 1=BT.709, 5=BT.601 etc.
+    if src_cs == 2:  # unspecified
+        src_cs = get_color_space(stream)
+        print(f"The video does not specify its color space, using {'BT.709' if src_cs == 1 else 'BT.601'}")
 
     frame_count = 0
     settings_mgr = get_settings_manager()
@@ -1252,6 +1291,8 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
         with tqdm(total=total_frames or None) as progress:
             for frame in container.decode(stream):
                 frame_bgr = video_frame_to_bgr(frame, stream)
+                if frame_count == 0:
+                    height, width = frame_bgr.shape[:2]
 
                 frame_filename = os.path.join(staging_frames, f"{frame_count:05d}.{frame_format}")
                 save_q.put((frame_filename, frame_bgr))
@@ -1576,6 +1617,7 @@ def _load_images(files_to_load, sequence_base_name, parent_window, staging_dir, 
     _replace_session(staging_dir, before_replace)
     core.VideoInfo.height, core.VideoInfo.width = first_image.shape[:2]
     core.VideoInfo.fps = 24.0
+    core.VideoInfo.color_space = 1  # don't keep the one of a previous video
     core.VideoInfo.total_frames = len(files_to_load)
 
     # Remember the source numbering so sequence exports can start from the same frame number
@@ -1614,6 +1656,7 @@ def restore_video_info():
         core.VideoInfo.width = width
         core.VideoInfo.height = height
         core.VideoInfo.fps = 24
+        core.VideoInfo.color_space = 1
         extension = core.get_frame_extension()
         core.VideoInfo.total_frames = len([f for f in os.listdir(core.frames_dir) if f.endswith(f".{extension}")])
 
@@ -1623,6 +1666,7 @@ def restore_video_info():
             session_height = settings_mgr.get_session_setting("video_height", 0)
             session_fps = settings_mgr.get_session_setting("video_fps", 0)
             session_frames = settings_mgr.get_session_setting("total_frames", 0)
+            core.VideoInfo.color_space = settings_mgr.get_session_setting("color_space", 1)
 
             if session_width > 0 and session_height > 0:
                 core.VideoInfo.width = session_width

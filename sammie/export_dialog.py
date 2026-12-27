@@ -33,8 +33,12 @@ class ExportPathManager:
         
         # Get in/out points
         total_frames = VideoInfo.total_frames
-        in_point = self.settings_mgr.get_session_setting("in_point", 0)
-        out_point = self.settings_mgr.get_session_setting("out_point", total_frames - 1)
+        in_point = self.settings_mgr.get_session_setting("in_point", None)
+        out_point = self.settings_mgr.get_session_setting("out_point", None)
+        if in_point is None:
+            in_point = 0
+        if out_point is None:
+            out_point = total_frames - 1
         
         # Get timestamp
         now = datetime.datetime.now()
@@ -614,6 +618,21 @@ class ExportDialog(QDialog):
         # Check for existing files
         settings = self._build_export_settings()
         output_paths, _ = self._generate_output_paths(settings)
+
+        if not output_paths:
+            show_message_dialog(self, title="Export Error", message="No objects found to export.", type="warning")
+            return False
+
+        # Objects with the same name would overwrite each other's file. Case is ignored
+        # because Windows and macOS don't tell "Arm" and "arm" apart.
+        if len({path.lower() for path in output_paths}) < len(output_paths):
+            show_message_dialog(
+                self, title="Invalid Settings",
+                message="Some objects have the same name, so their files would overwrite each other. "
+                        "Add the {object_id} tag to the filename, or rename the objects.",
+                type="warning"
+            )
+            return False
         
         if self.current_format.is_sequence:
             # For sequences, check if any frame files exist
@@ -764,6 +783,9 @@ class ExportDialog(QDialog):
     
     def _export_finished(self, success, message):
         """Handle export completion"""
+        # Check this first: closing the progress dialog also emits its canceled signal
+        cancelled = bool(self.export_worker and self.export_worker.should_cancel)
+
         if self.progress_dialog:
             self.progress_dialog.close()
             self.progress_dialog = None
@@ -771,7 +793,6 @@ class ExportDialog(QDialog):
         self.export_btn.setEnabled(True)
         
         # Show completion message
-        cancelled = bool(self.export_worker and self.export_worker.should_cancel)
         if success:
             show_message_dialog(self, title="Export Complete", message=message, type="info")
         elif cancelled:
@@ -800,7 +821,7 @@ class ExportDialog(QDialog):
         settings_mgr.set_app_setting('export_use_input_folder', self.use_input_folder_checkbox.isChecked())
         settings_mgr.set_app_setting('export_filename_template', self.filename_template_edit.text())
         settings_mgr.set_app_setting('export_antialias', self.antialias_checkbox.isChecked())
-        settings_mgr.set_app_setting('export_quality', self.quantizer_spin.value())
+        settings_mgr.set_app_setting('export_quantizer', self.quantizer_spin.value())
         settings_mgr.set_app_setting('export_include_original', self.include_original_checkbox.isChecked())
         settings_mgr.set_app_setting('export_multiple', self.export_multiple_checkbox.isChecked())
         settings_mgr.set_app_setting('export_folder_path', self.folder_edit.text())
@@ -840,7 +861,7 @@ class ExportDialog(QDialog):
             settings_mgr.get_app_setting('export_antialias', False)
         )
         self.quantizer_spin.setValue(
-            settings_mgr.get_app_setting('export_quality', 14)
+            settings_mgr.get_app_setting('export_quantizer', 14)
         )
         self.include_original_checkbox.setChecked(
             settings_mgr.get_app_setting('export_include_original', False)
@@ -881,7 +902,8 @@ class ExportDialog(QDialog):
         Object IDs that can be exported for the current output type.
 
         For matting output types, reads from the matting directory on disk so the list
-        reflects what was actually matted. A combined matte shows up as the pseudo object
+        reflects what was actually matted. Mattes left over from objects that no longer
+        have points are not listed, as they can't be rendered. A combined matte shows up as the pseudo object
         COMBINED_OBJECT_ID; since individual objects can be split out of it, the point
         objects are listed as well, except those that can't be split because their
         segmentation mask is missing on some frame of the export range.
@@ -891,7 +913,9 @@ class ExportDialog(QDialog):
         if self.output_type_combo.currentText() not in MATTING_OUTPUT_TYPES:
             return point_ids
 
-        matte_ids = self._get_matting_object_ids()
+        if not point_ids:
+            return []
+        matte_ids = [i for i in self._get_matting_object_ids() if i in point_ids or i == COMBINED_OBJECT_ID]
         if COMBINED_OBJECT_ID not in matte_ids:
             return matte_ids
 

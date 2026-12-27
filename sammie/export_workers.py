@@ -16,6 +16,20 @@ from sammie.export_formats import ExportSettings, FormatRegistry
 import re
 
 
+# Color primaries and transfer characteristics to tag exported videos with, by color matrix
+# (VideoInfo.color_space). The numbers only partly match: 9 is BT.2020 as matrix and as
+# primaries, but a log curve as transfer. The transfer of BT.2020 sources is not known
+# (it can be SDR, PQ or HLG), so it is left unspecified (2).
+COLOR_TAGS = {
+    1: (1, 1),   # BT.709
+    4: (4, 4),   # FCC
+    5: (5, 6),   # BT.601 PAL
+    6: (6, 6),   # BT.601 NTSC
+    7: (7, 7),   # SMPTE 240M
+    9: (9, 2),   # BT.2020
+}
+
+
 def get_sequence_offset(settings_mgr) -> int:
     """Start frame of an imported image sequence (0 if none).
     Added to the internal 0-based frame index when naming exported frames."""
@@ -35,6 +49,10 @@ def sequence_frame_filename(base_filename: str, frame_num: int, ext: str,
     if total_frames < 2:
         return f"{base_filename}.{ext}"
     return f"{base_filename}.{frame_num + offset:04d}.{ext}"
+
+
+class ExportError(Exception):
+    """An export problem to show to the user as it is, without a traceback"""
 
 
 class BaseExportWorker(QThread):
@@ -65,6 +83,10 @@ class BaseExportWorker(QThread):
     def cancel(self):
         self.should_cancel = True
     
+    def _has_nothing_to_export(self) -> bool:
+        """True if there would be no image to write: a matte needs at least one object"""
+        return self.settings.output_type.endswith('-Matte') and not self.points
+
     def _get_view_options(self, output_type: str, antialias: bool) -> dict:
         """Get view options for rendering"""
         settings_mgr = self.parent_window.settings_mgr if self.parent_window else None
@@ -86,6 +108,14 @@ class BaseExportWorker(QThread):
         
         return view_options
     
+    def _no_image_error(self, frame_num: int) -> ExportError:
+        """Error for a frame without an image. Skipping it would shorten the video or leave
+        a gap in the sequence, or report success without having written anything."""
+        if not self.points:
+            return ExportError("Nothing to export: there are no objects. "
+                               "Add points on the Segmentation tab first.")
+        return ExportError(f"Export stopped: there is no {self.settings.output_type} image for frame {frame_num}.")
+
     @staticmethod
     def _sanitize_name(name: str) -> str:
         """Sanitize name for use in filenames or layer names"""
@@ -108,6 +138,9 @@ class VideoExportWorker(BaseExportWorker):
         self.format = FormatRegistry.get_format(settings.format_id)
     
     def run(self):
+        if self._has_nothing_to_export():
+            self.finished.emit(False, "No objects found to export")
+            return
         try:
             if len(self.output_paths) > 1:
                 self._export_multiple()
@@ -120,6 +153,8 @@ class VideoExportWorker(BaseExportWorker):
                 self.finished.emit(True, f"Video exported successfully{frame_range_msg} to {self.output_paths[0]}")
         except InterruptedError as e:
             # User cancelled - emit with cancel message
+            self.finished.emit(False, str(e))
+        except ExportError as e:
             self.finished.emit(False, str(e))
         except Exception as e:
             import traceback
@@ -171,7 +206,9 @@ class VideoExportWorker(BaseExportWorker):
         has_alpha = 'Alpha' in self.settings.output_type
         
         # Create output container
-        container = av.open(output_path, mode='w')
+        # Without write_colr, MOV and MP4 files get no color tags if any of them is unspecified
+        is_mov = output_path.lower().endswith(('.mov', '.mp4'))
+        container = av.open(output_path, mode='w', options={'movflags': 'write_colr'} if is_mov else {})
         
         # Get frame rate
         fps = VideoInfo.fps
@@ -179,20 +216,25 @@ class VideoExportWorker(BaseExportWorker):
         
         # Create video stream
         stream = container.add_stream(self.format.get_codec_name(), rate=fps_rational)
-        stream.width = VideoInfo.width
-        stream.height = VideoInfo.height
+        # x264 and x265 only accept even sizes: repeat the last column / row if needed
+        needs_even_size = self.format.get_codec_name() in ('libx264', 'libx265')
+        pad_right = VideoInfo.width % 2 if needs_even_size else 0
+        pad_bottom = VideoInfo.height % 2 if needs_even_size else 0
+        stream.width = VideoInfo.width + pad_right
+        stream.height = VideoInfo.height + pad_bottom
         stream.pix_fmt = self.format.get_pixel_format(has_alpha)
         
         # Restore the source colorspace metadata onto the output stream
         src_cs    = int(VideoInfo.color_space)
-        if src_cs == 0: src_cs = 1 # Default to BT.709 if unspecified
+        if src_cs not in COLOR_TAGS: src_cs = 1 # Default to BT.709 if unspecified
+        primaries, transfer = COLOR_TAGS[src_cs]
 
         # Determine whether the output pixel format is YUV or RGB
         is_yuv_output = not stream.pix_fmt.startswith(('rgb', 'rgba', 'bgr', 'bgra', 'gbr', 'abgr', 'argb'))
         output_range = 1 if is_yuv_output else 2  # limited for YUV, full for RGB
 
-        stream.codec_context.color_primaries = src_cs
-        stream.codec_context.color_trc       = src_cs
+        stream.codec_context.color_primaries = primaries
+        stream.codec_context.color_trc       = transfer
         stream.codec_context.colorspace      = src_cs
         stream.codec_context.color_range     = output_range
 
@@ -219,7 +261,7 @@ class VideoExportWorker(BaseExportWorker):
                 )
                 
                 if frame_array is None:
-                    continue
+                    raise self._no_image_error(frame_num)
                 
                 # Handle alpha channel
                 if has_alpha and frame_array.shape[2] != 4:
@@ -227,6 +269,9 @@ class VideoExportWorker(BaseExportWorker):
                     frame_array = np.concatenate([frame_array, alpha_channel], axis=2)
                 elif not has_alpha and frame_array.shape[2] == 4:
                     frame_array = frame_array[:, :, :3]
+
+                if pad_right or pad_bottom:
+                    frame_array = cv2.copyMakeBorder(frame_array, 0, pad_bottom, 0, pad_right, cv2.BORDER_REPLICATE)
 
                 # Create AV frame
                 av_format = 'rgba' if has_alpha else 'rgb24'
@@ -309,6 +354,9 @@ class SequenceExportWorker(BaseExportWorker):
         )
     
     def run(self):
+        if self._has_nothing_to_export():
+            self.finished.emit(False, "No objects found to export")
+            return
         try:
             if self.format.format_id == 'exr':
                 self._export_exr_sequence()
@@ -318,6 +366,8 @@ class SequenceExportWorker(BaseExportWorker):
                 raise ValueError(f"Unsupported sequence format: {self.format.format_id}")
         except InterruptedError as e:
             # User cancelled - emit with cancel message
+            self.finished.emit(False, str(e))
+        except ExportError as e:
             self.finished.emit(False, str(e))
         except Exception as e:
             import traceback
@@ -484,24 +534,26 @@ class SequenceExportWorker(BaseExportWorker):
                     return_numpy=True, object_id_filter=object_id_filter
                 )
                 
-                if frame_array is not None:
-                    # Handle alpha channel
-                    if has_alpha and frame_array.shape[2] != 4:
-                        alpha_channel = np.full((frame_array.shape[0], frame_array.shape[1], 1), 255, dtype=np.uint8)
-                        frame_array = np.concatenate([frame_array, alpha_channel], axis=2)
-                    elif not has_alpha and frame_array.shape[2] == 4:
-                        frame_array = frame_array[:, :, :3]
+                if frame_array is None:
+                    raise self._no_image_error(frame_num)
 
-                    # Save PNG
-                    if has_alpha:
-                        bgra = cv2.cvtColor(frame_array, cv2.COLOR_RGBA2BGRA)
-                    else:
-                        bgra = cv2.cvtColor(frame_array, cv2.COLOR_RGB2BGR)
-                    ok, encoded = cv2.imencode('.png', bgra, [cv2.IMWRITE_PNG_COMPRESSION, 4])
-                    if not ok:
-                        raise RuntimeError(f"Failed to encode PNG for frame {frame_num + 1}")
-                    encoded.tofile(frame_path)
-                    exported_files.append(frame_path)
+                # Handle alpha channel
+                if has_alpha and frame_array.shape[2] != 4:
+                    alpha_channel = np.full((frame_array.shape[0], frame_array.shape[1], 1), 255, dtype=np.uint8)
+                    frame_array = np.concatenate([frame_array, alpha_channel], axis=2)
+                elif not has_alpha and frame_array.shape[2] == 4:
+                    frame_array = frame_array[:, :, :3]
+
+                # Save PNG
+                if has_alpha:
+                    bgra = cv2.cvtColor(frame_array, cv2.COLOR_RGBA2BGRA)
+                else:
+                    bgra = cv2.cvtColor(frame_array, cv2.COLOR_RGB2BGR)
+                ok, encoded = cv2.imencode('.png', bgra, [cv2.IMWRITE_PNG_COMPRESSION, 4])
+                if not ok:
+                    raise RuntimeError(f"Failed to encode PNG for frame {frame_num + 1}")
+                encoded.tofile(frame_path)
+                exported_files.append(frame_path)
                 
                 progress = int((i + 1) / self.export_frame_count * 100)
                 self.progress_updated.emit(progress)
