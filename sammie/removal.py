@@ -98,6 +98,101 @@ class RemovalManager(core.CallbackMixin):
         core.DeviceManager.clear_cache()
         print("Unloaded MiniMax-Remover model")
 
+    def _plan_crop(self, points, start_frame, end_frame, resize_fn, multiple,
+                   inpaint_grow, progress_dialog):
+        """
+        Decide which region of the frames to inpaint, and at what size.
+
+        One fixed rect covering the masks on every frame in the range is used, so the
+        models see a stable picture over time.
+
+        Args:
+            resize_fn: resize_image_minimax or resize_image_propainterx
+
+        Returns:
+            (crop_rect, process_size). Both are None when the full frame should be
+            processed as before. process_size is (width, height).
+            Returns False if the user cancelled.
+        """
+        if not get_settings_manager().get_session_setting("removal_crop", True):
+            return None, None
+
+        object_ids = sorted(set(p['object_id'] for p in points if 'object_id' in p))
+        progress_dialog.setLabelText("Finding region of interest...")
+
+        x1 = y1 = x2 = y2 = None
+        for frame_number in range(start_frame, end_frame + 1):
+            QApplication.processEvents()
+            if progress_dialog.wasCanceled():
+                return False
+            mask = core.load_postprocessed_masks_for_frame(
+                frame_number, object_ids, return_combined=True
+            )
+            if mask is None or not np.any(mask):
+                continue
+            bx, by, bw, bh = cv2.boundingRect((mask > 0).astype(np.uint8))
+            x1 = bx if x1 is None else min(x1, bx)
+            y1 = by if y1 is None else min(y1, by)
+            x2 = bx + bw - 1 if x2 is None else max(x2, bx + bw - 1)
+            y2 = by + bh - 1 if y2 is None else max(y2, by + bh - 1)
+
+        if x1 is None:
+            return None, None
+
+        frame_w, frame_h = core.VideoInfo.width, core.VideoInfo.height
+        blank = np.zeros((frame_h, frame_w), dtype=np.uint8)
+        full_h, full_w = resize_fn(blank, mask=True).shape[:2]
+
+        # composite_removal_over_original grows and then feathers the mask.
+        # The crop has to contain all of that.
+        margin = max(0, inpaint_grow + self.COMPOSITE_GROW) + self.FEATHER_RADIUS
+
+        crop_rect = core.compute_inpaint_crop_rect(
+            (x1, y1, x2, y2), (frame_w, frame_h), (full_w, full_h), margin, multiple=multiple
+        )
+        if crop_rect is None:
+            print("Crop to object: region is too large to benefit, processing full frame")
+            return None, None
+
+        crop_size = (crop_rect[2] - crop_rect[0] + 1, crop_rect[3] - crop_rect[1] + 1)
+        process_size = core.fit_to_pixel_budget(crop_size, (full_w, full_h), multiple)
+        print(f"Crop to object: {crop_size[0]}x{crop_size[1]} region at ({crop_rect[0]}, {crop_rect[1]}) "
+              f"of {frame_w}x{frame_h}, processing at {process_size[0]}x{process_size[1]}")
+        return crop_rect, process_size
+
+    def _resize_for_model(self, image, resize_fn, crop_rect, process_size, mask=False):
+        """Apply the crop (if any) and resize a frame or mask to the processing size."""
+        if crop_rect is None:
+            return resize_fn(image, mask=mask)
+        image = core.apply_crop(image, crop_rect)
+        if (image.shape[1], image.shape[0]) != process_size:
+            interpolation = cv2.INTER_NEAREST if mask else cv2.INTER_AREA
+            return cv2.resize(image, process_size, interpolation=interpolation)
+        return np.ascontiguousarray(image)
+
+    # The paste-back mask is grown by this much beyond the mask the model removed, then
+    # blurred. One pixel more than the blur radius keeps the removed area fully filled.
+    COMPOSITE_GROW = 11
+    FEATHER_RADIUS = 10
+
+    @staticmethod
+    def _plan_minimax_chunks(total, chunk_length, overlap):
+        """
+        Split `total` frames into chunks as (start, new_start, end), end exclusive.
+        Frames start..new_start-1 are already filled and serve as context.
+        chunk_length 0 means everything in one pass.
+        """
+        if chunk_length <= 0 or total <= chunk_length:
+            return [(0, 0, total)]
+        chunks = [(0, 0, chunk_length)]
+        done = chunk_length
+        while done < total:
+            end = min(total, done - overlap + chunk_length)
+            # The last chunk keeps its full length by taking more context
+            chunks.append((end - chunk_length, done, end))
+            done = end
+        return chunks
+
     def run_object_removal_minimax(self, points, parent_window=None):
         """
         Run MiniMax-Remover (inpainting) on all frames.
@@ -124,17 +219,12 @@ class RemovalManager(core.CallbackMixin):
         minimax_steps = settings_mgr.get_session_setting("minimax_steps", 6)
         inpaint_grow = settings_mgr.get_session_setting("inpaint_grow", 0)
 
-        # Pass in a blank image to see what it gets resized to
-        blank_image = np.zeros((core.VideoInfo.height, core.VideoInfo.width, 1), dtype=np.uint8)
-        blank_image = self.resize_image_minimax(blank_image, mask=True)
-        resized_h, resized_w = blank_image.shape[:2]
-
         # Create progress dialog
         progress_dialog = QProgressDialog("Loading MiniMax-Remover model...", "Cancel", 0, 0, parent_window)
         progress_dialog.setWindowTitle("Object Removal Progress")
         progress_dialog.setWindowModality(Qt.ApplicationModal)
         progress_dialog.show()
-        print(f"Loading MiniMax-Remover model to {device} with resolution {resized_w}x{resized_h}...")
+        print(f"Loading MiniMax-Remover model to {device}...")
         QApplication.processEvents()
 
         # Load model (close the application-modal dialog if loading raises)
@@ -158,78 +248,104 @@ class RemovalManager(core.CallbackMixin):
         print("Loading frames and masks...")
         QApplication.processEvents()
         try:
+            plan = self._plan_crop(points, start_frame, end_frame, self.resize_image_minimax, 16,
+                                   inpaint_grow, progress_dialog)
+            if plan is False:
+                progress_dialog.close()
+                return 0
+            crop_rect, process_size = plan
             frames, masks = self._load_all_frames_and_masks(points, inpaint_grow=inpaint_grow,
-                                                            start_frame=start_frame, end_frame=end_frame)
+                                                            start_frame=start_frame, end_frame=end_frame,
+                                                            crop_rect=crop_rect, process_size=process_size)
         except Exception:
             progress_dialog.close()
             raise
 
-        # Pad frames
-        pad_frames = (4 - (frames_to_process % 4)) % 4 + 1
-        if pad_frames > 0:
-            for _ in range(pad_frames):
-                frames.append(frames[-1].copy())
-                masks.append(masks[-1].copy())
+        chunk_length = settings_mgr.get_session_setting("minimax_chunk", 81)
+        overlap = settings_mgr.get_session_setting("minimax_overlap", 9)
+        chunks = self._plan_minimax_chunks(len(frames), chunk_length, overlap)
+        extension = core.get_frame_extension()
+        device_type = device.type
+        filled = {}  # frame index -> finished frame at model resolution, used as context
 
-        # Convert to tensors
-        device = core.DeviceManager.get_device()
-        frames = torch.from_numpy(np.stack(frames)).half().to(device)
-        masks = torch.from_numpy(np.stack(masks)).half().to(device)
-        masks = masks[:, :, :, None]
+        print(f"Running inference at {masks[0].shape[1]}x{masks[0].shape[0]} in {len(chunks)} chunk(s)...")
 
-        # Run inference
-        print("Running inference...")
-        QApplication.processEvents()
-        device_type = core.DeviceManager.get_device().type
-        try:
-            with torch.autocast(device_type=device_type, enabled=False), torch.no_grad():
-                output = self.pipe(
-                    images=frames,
-                    masks=masks,
-                    num_frames=masks.shape[0],
-                    height=masks.shape[1],
-                    width=masks.shape[2],
-                    num_inference_steps=minimax_steps,
-                    generator=torch.Generator(device=device).manual_seed(42),
-                ).frames[0]
-        except RuntimeError as e:
-            self.propagated = False
-            if "cancelled" in str(e).lower():
+        for chunk_number, (chunk_start, new_start, chunk_end) in enumerate(chunks):
+            if progress_dialog.wasCanceled():
                 print("User cancelled MiniMax processing.")
                 progress_dialog.close()
                 return 0
+
+            if len(chunks) > 1:
+                progress_dialog.setWindowTitle(
+                    f"Object Removal - chunk {chunk_number + 1} of {len(chunks)}")
+                print(f"Chunk {chunk_number + 1}/{len(chunks)}: frames "
+                      f"{start_frame + new_start} to {start_frame + chunk_end - 1}")
+
+            # Frames before new_start were filled by an earlier chunk. They go in as
+            # finished frames with nothing masked, so the model sees them as real background.
+            context_count = new_start - chunk_start
+            chunk_frames = [filled[i] for i in range(chunk_start, new_start)] + frames[new_start:chunk_end]
+            chunk_masks = [np.zeros_like(masks[0])] * context_count + masks[new_start:chunk_end]
+
+            # The model needs 4n+1 frames. Chunk lengths already are, so only a single pass is padded.
+            if len(chunks) == 1:
+                pad_frames = (4 - (len(chunk_frames) % 4)) % 4 + 1
             else:
+                pad_frames = (1 - len(chunk_frames)) % 4
+            chunk_frames += [chunk_frames[-1]] * pad_frames
+            chunk_masks += [chunk_masks[-1]] * pad_frames
+
+            frames_tensor = torch.from_numpy(np.stack(chunk_frames)).half().to(device)
+            masks_tensor = torch.from_numpy(np.stack(chunk_masks)).half().to(device)[:, :, :, None]
+
+            QApplication.processEvents()
+            try:
+                with torch.autocast(device_type=device_type, enabled=False), torch.no_grad():
+                    output = self.pipe(
+                        images=frames_tensor,
+                        masks=masks_tensor,
+                        num_frames=masks_tensor.shape[0],
+                        height=masks_tensor.shape[1],
+                        width=masks_tensor.shape[2],
+                        num_inference_steps=minimax_steps,
+                        generator=torch.Generator(device=device).manual_seed(42),
+                    ).frames[0]
+            except RuntimeError as e:
+                progress_dialog.close()
+                if "cancelled" in str(e).lower():
+                    print("User cancelled MiniMax processing.")
+                    return 0
+                raise
+            finally:
+                del frames_tensor, masks_tensor
+
+            # Save only the new frames. Context frames were saved by an earlier chunk,
+            # and padding frames are dropped.
+            progress_dialog.setLabelText("Saving frames...")
+            QApplication.processEvents()
+            try:
+                for index in range(new_start, chunk_end):
+                    result = output[index - chunk_start]
+                    frame_number = start_frame + index
+                    composited = self.composite_removal_over_original(
+                        np.uint8(result * 255), frame_number, points, crop_rect=crop_rect)
+                    output_path = os.path.join(core.removal_dir, f"{frame_number:05d}.{extension}")
+                    core.imwrite(output_path, cv2.cvtColor(composited, cv2.COLOR_RGB2BGR))
+
+                    # Keep real pixels outside the mask, so color shifts don't carry over
+                    if len(chunks) > 1:
+                        filled[index] = np.where(masks[index][:, :, None] > 0.5,
+                                                 result * 2.0 - 1.0, frames[index]).astype(np.float32)
+            except OSError:
                 progress_dialog.close()
                 raise
-        finally:
-            if frames is not None:
-                del frames
-            if masks is not None:
-                del masks
 
-        # Remove padding and convert
-        if pad_frames > 0:
-            output = output[:frames_to_process]
-        output = np.uint8(output * 255)
-
-        # Save frames
-        print("Saving frames...")
-        progress_dialog.setLabelText("Saving frames...")
-        QApplication.processEvents()
-        extension = core.get_frame_extension()
-
-        # Save processed frames
-        try:
-            for i, frame in enumerate(output):
-                frame_number = start_frame + i
-                composited = self.composite_removal_over_original(frame, frame_number, points)
-                output_path = os.path.join(core.removal_dir, f"{frame_number:05d}.{extension}")
-                frame_bgr = cv2.cvtColor(composited, cv2.COLOR_RGB2BGR)
-                core.imwrite(output_path, frame_bgr)
-        except OSError:
-            self.propagated = False
-            progress_dialog.close()
-            raise
+            # No later chunk reaches further back than one chunk length
+            for index in [i for i in filled if i < chunk_end - chunk_length]:
+                del filled[index]
+            del output
+            core.DeviceManager.clear_cache()
 
         if frame_count == frames_to_process:  # only set propagated if the whole video was processed
             self.propagated = True
@@ -239,7 +355,8 @@ class RemovalManager(core.CallbackMixin):
         progress_dialog.close()
         return True
 
-    def _load_all_frames_and_masks(self, points_list, inpaint_grow=5, start_frame=0, end_frame=None):
+    def _load_all_frames_and_masks(self, points_list, inpaint_grow=5, start_frame=0, end_frame=None,
+                                   crop_rect=None, process_size=None):
         """
         Load all frames and corresponding combined masks into memory, while resizing and processing.
         Used for MiniMax-Remover object removal.
@@ -288,10 +405,11 @@ class RemovalManager(core.CallbackMixin):
             if inpaint_grow != 0:
                 combined_mask = core.grow_shrink(combined_mask, inpaint_grow)
 
-            # Resize and normalize frame and mask
-            frame = self.resize_image_minimax(frame)
+            # Crop, resize and normalize frame and mask
+            frame = self._resize_for_model(frame, self.resize_image_minimax, crop_rect, process_size)
             frame = frame.astype(np.float32) / 127.5 - 1.0
-            combined_mask = self.resize_image_minimax(combined_mask, mask=True)
+            combined_mask = self._resize_for_model(combined_mask, self.resize_image_minimax,
+                                                   crop_rect, process_size, mask=True)
             combined_mask = (combined_mask.astype(np.float32) / 255.0 > 0.5).astype(np.float32)
 
             frames.append(frame)
@@ -300,7 +418,7 @@ class RemovalManager(core.CallbackMixin):
         print(f"Loaded {len(frames)} frames and masks into memory.")
         return frames, masks
 
-    def composite_removal_over_original(self, processed_frame, frame_number, points):
+    def composite_removal_over_original(self, processed_frame, frame_number, points, crop_rect=None):
         """
         Composite a processed removal frame over the original full-resolution frame.
         Only the masked regions use the processed (lower-res) frame, everything else
@@ -310,6 +428,7 @@ class RemovalManager(core.CallbackMixin):
             processed_frame: Processed frame from removal pipeline (RGB, may be lower resolution)
             frame_number: Frame number to load original for
             points: Points list to determine which masks to use
+            crop_rect: Region of the original frame that processed_frame covers, or None
 
         Returns:
             np.ndarray: Composited RGB frame at original resolution
@@ -321,10 +440,18 @@ class RemovalManager(core.CallbackMixin):
         original_frame = core.load_base_frame(frame_number)
         if original_frame is None:
             print(f"Warning: Could not load original frame {frame_number}, using processed frame only")
-            return cv2.resize(processed_frame, original_size, interpolation=cv2.INTER_LINEAR)
+            if crop_rect is None:
+                return cv2.resize(processed_frame, original_size, interpolation=cv2.INTER_LINEAR)
+            raise OSError(f"Could not load original frame {frame_number}")
 
-        # Resize processed frame to original size
-        frame_restored = cv2.resize(processed_frame, original_size, interpolation=cv2.INTER_LINEAR)
+        # Resize processed frame to original size, or back into its place in the frame
+        if crop_rect is None:
+            frame_restored = cv2.resize(processed_frame, original_size, interpolation=cv2.INTER_LINEAR)
+        else:
+            x1, y1, x2, y2 = crop_rect
+            frame_restored = original_frame.copy()
+            frame_restored[y1:y2 + 1, x1:x2 + 1] = cv2.resize(
+                processed_frame, (x2 - x1 + 1, y2 - y1 + 1), interpolation=cv2.INTER_LINEAR)
 
         # Load postprocessed original masks
         object_ids = list(dict.fromkeys(p['object_id'] for p in points if 'object_id' in p))
@@ -338,13 +465,13 @@ class RemovalManager(core.CallbackMixin):
 
         # Apply additional inpaint_grow
         inpaint_grow = settings_mgr.get_session_setting("inpaint_grow", 0)
-        inpaint_grow = inpaint_grow + 21  # make it much larger to account for feathering
+        inpaint_grow = inpaint_grow + self.COMPOSITE_GROW  # make room for feathering
 
         if inpaint_grow != 0:
             original_mask = core.grow_shrink(original_mask, inpaint_grow)
 
         # Apply feathering to the mask for smoother transitions
-        feather_radius = 10
+        feather_radius = self.FEATHER_RADIUS
         mask_feathered = cv2.GaussianBlur(original_mask, (feather_radius * 2 + 1, feather_radius * 2 + 1), 0)
 
         # Convert mask to 3-channel and normalize to [0, 1]
@@ -421,7 +548,8 @@ class RemovalManager(core.CallbackMixin):
         max_size = settings_mgr.get_session_setting("propainterx_resolution", 720)
         return core.resize_to_limit(image, max_size, multiple=8, mask=mask)
 
-    def _load_all_frames_and_masks_propainterx(self, points_list, inpaint_grow=0, start_frame=0, end_frame=None, on_progress=None):
+    def _load_all_frames_and_masks_propainterx(self, points_list, inpaint_grow=0, start_frame=0, end_frame=None, on_progress=None,
+                                               crop_rect=None, process_size=None):
         """
         Load all frames and corresponding combined masks into memory, resized for ProPainterX.
         Unlike the MiniMax loader, frames/masks are left as raw uint8 (ProPainterX's own
@@ -468,8 +596,9 @@ class RemovalManager(core.CallbackMixin):
             if inpaint_grow != 0:
                 combined_mask = core.grow_shrink(combined_mask, inpaint_grow)
 
-            frame = self.resize_image_propainterx(frame)
-            combined_mask = self.resize_image_propainterx(combined_mask, mask=True)
+            frame = self._resize_for_model(frame, self.resize_image_propainterx, crop_rect, process_size)
+            combined_mask = self._resize_for_model(combined_mask, self.resize_image_propainterx,
+                                                   crop_rect, process_size, mask=True)
             combined_mask = ((combined_mask > 127) * 255).astype(np.uint8)
 
             frames.append(frame)
@@ -537,9 +666,15 @@ class RemovalManager(core.CallbackMixin):
             QApplication.processEvents()
 
         try:
+            plan = self._plan_crop(points, start_frame, end_frame, self.resize_image_propainterx, 8,
+                                   inpaint_grow, progress_dialog)
+            if plan is False:
+                progress_dialog.close()
+                return 0
+            crop_rect, process_size = plan
             frames, masks = self._load_all_frames_and_masks_propainterx(
                 points, inpaint_grow=inpaint_grow, start_frame=start_frame, end_frame=end_frame,
-                on_progress=on_load_progress,
+                on_progress=on_load_progress, crop_rect=crop_rect, process_size=process_size,
             )
         except Exception:
             progress_dialog.close()
@@ -569,7 +704,8 @@ class RemovalManager(core.CallbackMixin):
 
         def on_frame_done(idx, frame):
             frame_number = start_frame + idx
-            composited = self.composite_removal_over_original(frame, frame_number, points)
+            composited = self.composite_removal_over_original(frame, frame_number, points,
+                                                              crop_rect=crop_rect)
             output_path = os.path.join(core.removal_dir, f"{frame_number:05d}.{extension}")
             frame_bgr = cv2.cvtColor(composited, cv2.COLOR_RGB2BGR)
             core.imwrite(output_path, frame_bgr)
