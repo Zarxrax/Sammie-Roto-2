@@ -51,6 +51,18 @@ def sequence_frame_filename(base_filename: str, frame_num: int, ext: str,
     return f"{base_filename}.{frame_num + offset:04d}.{ext}"
 
 
+def export_frame_range(use_inout: bool, in_point, out_point, total_frames: int):
+    """(start_frame, end_frame) of an export, inclusive. Each marker also works without
+    the other, as in tracking and matting."""
+    start_frame, end_frame = 0, total_frames - 1
+    if use_inout:
+        if in_point is not None:
+            start_frame = max(0, in_point)
+        if out_point is not None:
+            end_frame = min(total_frames - 1, out_point)
+    return start_frame, end_frame
+
+
 class ExportError(Exception):
     """An export problem to show to the user as it is, without a traceback"""
 
@@ -71,12 +83,7 @@ class BaseExportWorker(QThread):
         self.parent_window = parent_window
         
         # Calculate frame range
-        if settings.use_inout and settings.in_point is not None and settings.out_point is not None:
-            self.start_frame = max(0, settings.in_point)
-            self.end_frame = min(total_frames - 1, settings.out_point)
-        else:
-            self.start_frame = 0
-            self.end_frame = total_frames - 1
+        self.start_frame, self.end_frame = export_frame_range(settings.use_inout, settings.in_point, settings.out_point, total_frames)
         
         self.export_frame_count = self.end_frame - self.start_frame + 1
     
