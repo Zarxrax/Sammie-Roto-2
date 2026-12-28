@@ -15,7 +15,7 @@ from sammie.core import (VideoInfo, COMBINED_OBJECT_ID, matte_stem, matted_frame
                          list_matte_ids, frames_missing_split_masks)
 from sammie.gui_widgets import show_message_dialog
 from sammie.export_formats import FormatRegistry, ExportSettings
-from sammie.export_workers import VideoExportWorker, SequenceExportWorker, get_sequence_offset, sequence_frame_filename
+from sammie.export_workers import VideoExportWorker, SequenceExportWorker, get_sequence_offset, sequence_frame_filename, export_frame_range
 
 
 class ExportPathManager:
@@ -697,12 +697,7 @@ class ExportDialog(QDialog):
         total_frames = VideoInfo.total_frames
         
         # Determine frame range
-        if settings.use_inout and settings.in_point is not None and settings.out_point is not None:
-            start_frame = max(0, settings.in_point)
-            end_frame = min(total_frames - 1, settings.out_point)
-        else:
-            start_frame = 0
-            end_frame = total_frames - 1
+        start_frame, end_frame = export_frame_range(settings.use_inout, settings.in_point, settings.out_point, total_frames)
         
         # Check every frame in the range, named exactly as the worker will name them
         # (including the imported sequence's start-frame offset and single-frame naming)
@@ -753,11 +748,8 @@ class ExportDialog(QDialog):
     def _get_initial_progress_text(self, settings: ExportSettings, output_paths: list) -> str:
         """Get initial progress dialog text"""
         if self.current_format.is_sequence:
-            total_frames = VideoInfo.total_frames
-            if settings.use_inout and settings.in_point is not None and settings.out_point is not None:
-                frame_count = settings.out_point - settings.in_point + 1
-            else:
-                frame_count = total_frames
+            start_frame, end_frame = export_frame_range(settings.use_inout, settings.in_point, settings.out_point, VideoInfo.total_frames)
+            frame_count = end_frame - start_frame + 1
             return f"Exporting {frame_count} {self.current_format.display_name} frames..."
         elif len(output_paths) > 1:
             return f"Exporting {len(output_paths)} videos..."
@@ -888,14 +880,12 @@ class ExportDialog(QDialog):
 
     def _get_export_range(self) -> tuple:
         """(start_frame, end_frame) that an export would cover, mirroring the export workers."""
-        total_frames = VideoInfo.total_frames
-        if self.use_inout_checkbox.isChecked() and self.parent_window:
+        in_point = out_point = None
+        if self.parent_window:
             settings_mgr = self.parent_window.settings_mgr
             in_point = settings_mgr.get_session_setting("in_point", None)
             out_point = settings_mgr.get_session_setting("out_point", None)
-            if in_point is not None and out_point is not None:
-                return max(0, in_point), min(total_frames - 1, out_point)
-        return 0, total_frames - 1
+        return export_frame_range(self.use_inout_checkbox.isChecked(), in_point, out_point, VideoInfo.total_frames)
 
     def _get_available_object_ids(self) -> list:
         """
@@ -932,15 +922,11 @@ class ExportDialog(QDialog):
         only hold a subset. With in/out markers enabled, only frames between them
         are considered.
         """
-        in_point = out_point = None
-        if self.use_inout_checkbox.isChecked() and self.parent_window:
-            settings_mgr = self.parent_window.settings_mgr
-            in_point = settings_mgr.get_session_setting("in_point", None)
-            out_point = settings_mgr.get_session_setting("out_point", None)
+        start_frame, end_frame = self._get_export_range()
 
         ids = set()
         for frame_num in matted_frame_numbers():
-            if in_point is not None and out_point is not None and not in_point <= frame_num <= out_point:
+            if not start_frame <= frame_num <= end_frame:
                 continue
             ids.update(list_matte_ids(frame_num))
         return sorted(ids)
