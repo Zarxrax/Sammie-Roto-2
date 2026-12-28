@@ -44,6 +44,7 @@ class VideoInfo:
     fps = 0
     total_frames = 0
     color_space = 1
+    pixel_aspect = "1"  # width / height of a pixel as a fraction, e.g. "64/45" for anamorphic video
 
 class DeviceManager:
     _device = None

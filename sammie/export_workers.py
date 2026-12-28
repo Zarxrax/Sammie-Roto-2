@@ -230,6 +230,7 @@ class VideoExportWorker(BaseExportWorker):
         stream.width = VideoInfo.width + pad_right
         stream.height = VideoInfo.height + pad_bottom
         stream.pix_fmt = self.format.get_pixel_format(has_alpha)
+        stream.codec_context.sample_aspect_ratio = Fraction(VideoInfo.pixel_aspect)
         
         # Restore the source colorspace metadata onto the output stream
         src_cs    = int(VideoInfo.color_space)
@@ -590,6 +591,7 @@ class SequenceExportWorker(BaseExportWorker):
             height, width = first_layer.shape
             
             header = OpenEXR.Header(width, height)
+            header['pixelAspectRatio'] = float(Fraction(VideoInfo.pixel_aspect))
             FLOAT = Imath.PixelType(Imath.PixelType.FLOAT)
             
             # Declare channels
