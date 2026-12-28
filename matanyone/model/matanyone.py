@@ -83,7 +83,8 @@ class MatAnyone(nn.Module):
             *,
             deep_update: bool = True,
             chunk_size: int = -1,
-            need_weights: bool = False) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            need_weights: bool = False,
+            need_summaries: bool = True) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         image = (image - self.pixel_mean) / self.pixel_std
         others = self._get_others(masks)
         mask_value, new_sensory = self.mask_encoder(image,
@@ -93,6 +94,8 @@ class MatAnyone(nn.Module):
                                                     others,
                                                     deep_update=deep_update,
                                                     chunk_size=chunk_size)
+        if not need_summaries:  # only the mask value is wanted (non-memory frames)
+            return mask_value, new_sensory, None, None
         object_summaries, object_logits = self.object_summarizer(masks, mask_value, need_weights)
         return mask_value, new_sensory, object_summaries, object_logits
 

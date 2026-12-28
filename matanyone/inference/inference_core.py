@@ -382,7 +382,8 @@ class InferenceCore:
                             self.last_mask,
                             deep_update=False,
                             chunk_size=self.chunk_size,
-                            need_weights=self.save_aux)
+                            need_weights=self.save_aux,
+                            need_summaries=False)
             self.last_msk_value = msk_value
 
         if delete_buffer:

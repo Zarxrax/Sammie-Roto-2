@@ -68,6 +68,7 @@ class MemoryManager:
 
         self.config_stale = True
         self.engaged = False
+        self._smp_cache = {}  # downsampled memory for SMP, valid while the memory key tensor stays the same
 
     def update_config(self, cfg) -> None:
         self.config_stale = True
@@ -130,8 +131,18 @@ class MemoryManager:
 
     def _sparse_memory_propagation(self, msk_value, memory_key, shrinkage, query_key, selection, pix_feat,
                                    last_pix_feat, last_pred_mask, last_msk_value, network: MatAnyone,
-                                   h: int, w: int) -> torch.Tensor:
+                                   h: int, w: int, objects=()) -> torch.Tensor:
         """Returns the memory readout (1 x num_objects x CV x h x w)."""
+        # The memory store replaces its tensors whenever the memory changes (every mem_every frames):
+        # until then, reuse the downsampled memory of the previous frames
+        if self._smp_cache.get('src') is not memory_key or self._smp_cache.get('objects') != tuple(objects):
+            self._smp_cache = {'src': memory_key, 'objects': tuple(objects)}
+
+        def down_memory(x, T, s, name):
+            if (name, s) not in self._smp_cache:
+                self._smp_cache[name, s] = self._down_memory(x, T, s)
+            return self._smp_cache[name, s]
+
         assert query_key.shape[0] == 1, 'Sparse Memory Propagation runs with batch size 1 (no flip_aug)'
         T = memory_key.shape[-1] // self.HW
         scales = smp_levels(self.H, self.W, self.smp_budget)
@@ -139,9 +150,9 @@ class MemoryManager:
         q_key, q_sel = query_key.view(1, -1, h, w), selection.view(1, -1, h, w)
 
         # 1) low-resolution propagation: dense matching on the coarsest grid
-        affinity_0 = get_affinity(self._down_memory(memory_key, T, s0), self._down_memory(shrinkage, T, s0),
+        affinity_0 = get_affinity(down_memory(memory_key, T, s0, 'k'), down_memory(shrinkage, T, s0, 's'),
                                   self._down(q_key, s0).flatten(2), self._down(q_sel, s0).flatten(2))
-        readout = self._readout(affinity_0, self._down_memory(msk_value, T, s0))
+        readout = self._readout(affinity_0, down_memory(msk_value, T, s0, 'v'))
         readout = readout.view(*readout.shape[:-1], -(-h // s0), -(-w // s0))
 
         for s_prev, s in zip(scales, scales[1:]):
@@ -156,7 +167,7 @@ class MemoryManager:
             if idx.numel() == 0:
                 continue
             key, shr, val = (memory_key, shrinkage, msk_value) if s == 1 else \
-                (self._down_memory(memory_key, T, s), self._down_memory(shrinkage, T, s), self._down_memory(msk_value, T, s))
+                (down_memory(memory_key, T, s, 'k'), down_memory(shrinkage, T, s, 's'), down_memory(msk_value, T, s, 'v'))
             qk, qe = (self._down(q_key, s).flatten(2)[..., idx], self._down(q_sel, s).flatten(2)[..., idx]) if s > 1 else \
                 (query_key[..., idx], selection[..., idx])
             # 3) memory pruning; a single-frame memory bank is small and is not pruned
@@ -164,8 +175,11 @@ class MemoryManager:
                 keep = self._memory_pruning(affinity_0[0], selected, T, s0 // s)
                 key, shr, val = key[..., keep], shr[..., keep], val[..., keep]
             # 4) high-resolution propagation on the selected queries and the kept memory
-            affinity = do_softmax(get_similarity(key, shr, qk, qe), top_k=self.top_k, inplace=True)
-            readout.flatten(-2)[..., idx] = self._readout(affinity, val)
+            # Top-k softmax, then read out from the top-k memory entries only, instead of building
+            # a dense N x Q affinity matrix that is almost all zeros
+            weights, indices = topk_similarity(key, shr, qk, qe, self.top_k)
+            out = topk_readout(weights, indices, val.flatten(1, 2))  # 1 x (num_objects * CV) x Q
+            readout.flatten(-2)[..., idx] = out.view(1, *val.shape[1:3], -1)
         return readout
 
     def _get_mask_by_ids(self, mask: torch.Tensor, obj_ids: List[int]) -> torch.Tensor:
@@ -270,6 +284,7 @@ class MemoryManager:
         for bucket_id, bucket in buckets.items():
             use_smp = (self.smp_enabled and min(self.H, self.W) * 16 >= self.smp_min_short_side
                        and not (self.use_long_term and self.long_mem.engaged(bucket_id)))
+            use_topk = False
             if self.use_long_term and self.long_mem.engaged(bucket_id):
                 # Use long-term memory
                 long_mem_size = self.long_mem.size(bucket_id)
@@ -298,7 +313,11 @@ class MemoryManager:
                 # no long-term memory
                 memory_key = self.work_mem.key[bucket_id]
                 shrinkage = self.work_mem.shrinkage[bucket_id]
-                if not use_smp:
+                # dense matching without long-term memory: keep only the top-k of each query
+                use_topk = not use_smp and not self.use_long_term and uncert_mask is None
+                if use_topk:
+                    weights, indices = topk_similarity(memory_key, shrinkage, query_key, selection, self.top_k)
+                elif not use_smp:
                     similarity = get_similarity(memory_key, shrinkage, query_key, selection, uncert_mask=uncert_mask)
                     if self.use_long_term:
                         affinity, usage = do_softmax(similarity,
@@ -323,7 +342,10 @@ class MemoryManager:
                 if use_smp:
                     visual_readout = self._sparse_memory_propagation(
                         this_msk_value, memory_key, shrinkage, query_key, selection, pix_feat, last_pix_feat,
-                        last_pred_mask, last_msk_value, network, h, w)
+                        last_pred_mask, last_msk_value, network, h, w, objects)
+                elif use_topk and not (self.use_long_term and self.long_mem.engaged(bucket_id)):
+                    visual_readout = topk_readout(weights, indices, this_msk_value.flatten(1, 2)).view(
+                        bs, len(objects), self.CV, h, w)
                 else:
                     visual_readout = self._readout(affinity,
                                                    this_msk_value, uncert_mask).view(bs, len(objects), self.CV, h, w)
