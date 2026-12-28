@@ -11,7 +11,7 @@ import multiprocessing
 import av
 from tqdm import tqdm
 from PySide6.QtGui import QPixmap, QImage
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QEventLoop
 from PySide6.QtWidgets import QProgressDialog, QApplication, QMessageBox
 from sam2.build_sam import build_sam2_video_predictor
 from sammie import core
@@ -433,7 +433,10 @@ class SamManager(core.CallbackMixin):
                     except Exception as e:
                         print(f"Error updating display: {e}")
 
-                QApplication.processEvents()
+                # Without a dialog to block the window, a click handled here would start another
+                # step inside this one. Leave it in the queue until this step is finished.
+                QApplication.processEvents(QEventLoop.AllEvents if show_progress
+                                           else QEventLoop.ExcludeUserInputEvents)
                 if progress_dialog is not None and progress_dialog.wasCanceled():
                     cancelled = True
                     break
@@ -452,7 +455,8 @@ class SamManager(core.CallbackMixin):
         if last_frame_idx is not None:
             try:
                 parent_window.frame_slider.setValue(last_frame_idx)
-                QApplication.processEvents()
+                QApplication.processEvents(QEventLoop.AllEvents if show_progress
+                                           else QEventLoop.ExcludeUserInputEvents)
             except Exception as e:
                 print(f"Error updating display: {e}")
 

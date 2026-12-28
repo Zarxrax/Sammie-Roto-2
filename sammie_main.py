@@ -2013,6 +2013,10 @@ class MainWindow(QMainWindow):
                 if self.sam_manager.ready:
                     self.sam_manager.predictor.remove_object(self.sam_manager.inference_state, object_id)
                 self._invalidate_deduplication()
+                # The object is still part of these results. Mattes of the other objects stay valid.
+                self.removal_manager.propagated = False
+                if any(core.has_combined_matte(frame) for frame in core.matted_frame_numbers()):
+                    self.matany_manager.propagated = False
             if len(self.point_manager.points) == 0:
                 # Reset predictor when no points remain
                 if self.sam_manager.ready:
@@ -2631,8 +2635,12 @@ class MainWindow(QMainWindow):
             # Clear deduplication, matting, and dedupe status when tracking is cleared
             if not self.sam_manager.propagated:
                 self._invalidate_deduplication()
-                self.matany_manager.propagated = False
-                self.removal_manager.propagated = False
+                if self.matany_manager.propagated:
+                    self.matany_manager.propagated = False
+                    self.update_matting_status()
+                if self.removal_manager.propagated:
+                    self.removal_manager.propagated = False
+                    self.update_removal_status()
             self.update_deduplicate_status()
 
     def _invalidate_deduplication(self):
