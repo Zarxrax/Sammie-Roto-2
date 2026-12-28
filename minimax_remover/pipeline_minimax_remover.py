@@ -57,7 +57,11 @@ class Minimax_Remover_Pipeline(DiffusionPipeline):
     def enable_vae_tiling(self):
         """Enable tiled VAE decoding for lower memory usage"""
         if hasattr(self.vae, 'enable_tiling'):
-            self.vae.enable_tiling()
+            # Larger than the 256px default: less overlap to reprocess, so faster, for more VRAM
+            self.vae.enable_tiling(
+                tile_sample_min_height=512, tile_sample_min_width=512,
+                tile_sample_stride_height=448, tile_sample_stride_width=448,
+            )
     
     def offload_vae_to_cpu(self, device):
         """Move VAE to CPU and clear cache"""

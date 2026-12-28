@@ -133,17 +133,23 @@ class _DownloadWorker(QObject):
                 self.overall_progress.emit(done, total)
                 continue
 
-            # Ensure destination directory exists
-            Path(spec.dest_dir).mkdir(parents=True, exist_ok=True)
-
             self.file_started.emit(idx, spec.filename)
 
             try:
+                # Ensure destination directory exists
+                try:
+                    Path(spec.dest_dir).mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    # e.g. no permission, or a link to a drive that is not connected
+                    raise RuntimeError(f"Could not create the folder '{spec.dest_dir}': {exc}") from exc
                 self._download_one(idx, spec)
             except Exception as exc:
-                # Clean up partial file
-                if spec.part_path.exists():
+                # Clean up partial file. If that fails too, still report the first error:
+                # the dialog can't be closed until one of the signals below arrives.
+                try:
                     spec.part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 if self._abort:
                     self.cancelled.emit()
                 else:

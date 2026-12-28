@@ -979,6 +979,17 @@ class ObjectRemovalTab(QWidget):
             lambda: self._reset_slider_to_default(self.shrink_grow_slider, default_grow)
         )
         
+        self.removal_crop_checkbox = QCheckBox()
+        self.removal_crop_checkbox.setChecked(settings_mgr.get_session_setting("removal_crop", True))
+        self.removal_crop_checkbox.setToolTip(
+            "Only process the region around the masked objects, which keeps more detail at high resolutions."
+        )
+        self.removal_crop_checkbox.stateChanged.connect(
+            lambda _: settings_mgr.set_session_setting("removal_crop", self.removal_crop_checkbox.isChecked())
+        )
+        shrink_grow_layout.addWidget(QLabel("Crop to Object:"), 1, 0)
+        shrink_grow_layout.addWidget(self.removal_crop_checkbox, 1, 1, 1, 2)
+
         layout.addWidget(shrink_grow_group)
 
     def _create_propainterx_parameters(self, layout):
@@ -1053,6 +1064,32 @@ class ObjectRemovalTab(QWidget):
             lambda state: settings_mgr.set_session_setting("minimax_vae_tiling", self.minimax_vae_tiling_checkbox.isChecked())
         )
         params_layout.addWidget(self.minimax_vae_tiling_checkbox, row, 1, 1, 2)
+
+        row += 1
+
+        # Chunk length and overlap for long clips
+        params_layout.addWidget(QLabel("Chunk Length:"), row, 0)
+        self.minimax_chunk_combo = QComboBox()
+        self.minimax_chunk_combo.addItems(["Off", "33", "49", "81", "121", "161"])
+        chunk = settings_mgr.get_session_setting("minimax_chunk", 81)
+        self.minimax_chunk_combo.setCurrentText(str(chunk) if chunk else "Off")
+        self.minimax_chunk_combo.setToolTip("Frames processed at once. Shorter chunks use less memory. Off processes the whole range in one pass.")
+        self.minimax_chunk_combo.currentTextChanged.connect(
+            lambda v: settings_mgr.set_session_setting("minimax_chunk", 0 if v == "Off" else int(v))
+        )
+        params_layout.addWidget(self.minimax_chunk_combo, row, 1, 1, 2)
+
+        row += 1
+
+        params_layout.addWidget(QLabel("Chunk Overlap:"), row, 0)
+        self.minimax_overlap_combo = QComboBox()
+        self.minimax_overlap_combo.addItems(["5", "9", "13", "17", "25"])
+        self.minimax_overlap_combo.setCurrentText(str(settings_mgr.get_session_setting("minimax_overlap", 9)))
+        self.minimax_overlap_combo.setToolTip("Already filled frames shown to the next chunk. More may improve consistency but is slower.")
+        self.minimax_overlap_combo.currentTextChanged.connect(
+            lambda v: settings_mgr.set_session_setting("minimax_overlap", int(v))
+        )
+        params_layout.addWidget(self.minimax_overlap_combo, row, 1, 1, 2)
         
         row += 1
         
@@ -1126,6 +1163,10 @@ class ObjectRemovalTab(QWidget):
         vae_tiling = settings_mgr.get_session_setting("minimax_vae_tiling", False)
         self.minimax_vae_tiling_checkbox.setChecked(vae_tiling)
         
+        chunk = settings_mgr.get_session_setting("minimax_chunk", 81)
+        self.minimax_chunk_combo.setCurrentText(str(chunk) if chunk else "Off")
+        self.minimax_overlap_combo.setCurrentText(str(settings_mgr.get_session_setting("minimax_overlap", 9)))
+
         steps = settings_mgr.get_session_setting("minimax_steps", 6)
         self.minimax_steps_slider.setValue(steps)
         self.minimax_steps_value.setText(str(steps))
@@ -1134,6 +1175,7 @@ class ObjectRemovalTab(QWidget):
         shrink_grow = settings_mgr.get_session_setting("inpaint_grow", 5)
         self.shrink_grow_slider.setValue(shrink_grow)
         self.shrink_grow_value.setText(str(shrink_grow))
+        self.removal_crop_checkbox.setChecked(settings_mgr.get_session_setting("removal_crop", True))
 
     def update_removal_status(self, is_completed):
         """Update the Run Object Removal button text based on completion state"""
@@ -2614,10 +2656,13 @@ class MainWindow(QMainWindow):
 
         # Save current object removal settings as the new defaults
         self.settings_mgr.set_app_setting("default_removal_method", self.removal_tab.method_combo.currentText())
+        self.settings_mgr.set_app_setting("default_removal_crop", self.settings_mgr.get_session_setting("removal_crop", True))
         self.settings_mgr.set_app_setting("default_propainterx_resolution", self.settings_mgr.get_session_setting("propainterx_resolution", 480))
         self.settings_mgr.set_app_setting("default_minimax_resolution", self.settings_mgr.get_session_setting("minimax_resolution", 480))
         self.settings_mgr.set_app_setting("default_minimax_vae_tiling", self.settings_mgr.get_session_setting("minimax_vae_tiling", False))
         self.settings_mgr.set_app_setting("default_minimax_steps", self.settings_mgr.get_session_setting("minimax_steps", 6))
+        self.settings_mgr.set_app_setting("default_minimax_chunk", self.settings_mgr.get_session_setting("minimax_chunk", 81))
+        self.settings_mgr.set_app_setting("default_minimax_overlap", self.settings_mgr.get_session_setting("minimax_overlap", 9))
         
         if self.removal_tab.method_combo.currentText() == 'MiniMax-Remover':
             try:

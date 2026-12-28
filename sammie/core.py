@@ -578,6 +578,80 @@ def resize_to_limit(image, max_size, multiple=8, mask=False, interpolation=None,
     return image
 
 
+def compute_inpaint_crop_rect(bbox, frame_size, budget_size, margin, multiple=8,
+                              context=0.25, min_context=32, min_side=384):
+    """
+    Turn a tight mask bounding box into a crop window for inpainting.
+
+    Unlike matting, inpainting needs to see plenty of background around the object,
+    and it should never cost more memory than processing the full frame would.
+
+    Args:
+        bbox:        (x1, y1, x2, y2) pixel-inclusive box around the mask on all frames
+        frame_size:  (width, height) of the source frames
+        budget_size: (width, height) the full frame would be processed at. Its area
+                     is the pixel budget for the crop.
+        margin:      pixels beyond the bbox that compositing may touch (grow + feather)
+        multiple:    crop dimensions are aligned to this value where the frame allows
+        context:     padding per side as a fraction of the bbox size
+        min_context: minimum background per side, in addition to margin
+        min_side:    smallest crop dimension (frame permitting)
+
+    Returns:
+        (x1, y1, x2, y2) pixel-inclusive, or None if the full frame should be used.
+    """
+    frame_w, frame_h = frame_size
+    budget = budget_size[0] * budget_size[1]
+    x1, y1, x2, y2 = bbox
+
+    def round_up(v):
+        return -(-int(v) // multiple) * multiple
+
+    # Required region: the object plus its context, clamped to the frame
+    pad_x = max(margin + min_context, int((x2 - x1 + 1) * context))
+    pad_y = max(margin + min_context, int((y2 - y1 + 1) * context))
+    x1, y1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
+    x2, y2 = min(frame_w - 1, x2 + pad_x), min(frame_h - 1, y2 + pad_y)
+
+    req_w = min(frame_w, round_up(max(x2 - x1 + 1, min_side)))
+    req_h = min(frame_h, round_up(max(y2 - y1 + 1, min_side)))
+
+    # If the crop is smaller than the pixel budget, widen it to use the budget.
+    # This is extra context at native resolution. Even out the sides first.
+    w, h = float(req_w), float(req_h)
+    if w * h < budget:
+        if w < h:
+            w = min(frame_w, max(w, min(h, budget / h)))
+        else:
+            h = min(frame_h, max(h, min(w, budget / w)))
+        scale = max(1.0, (budget / (w * h)) ** 0.5)
+        w, h = min(frame_w, w * scale), min(frame_h, h * scale)
+        w = min(frame_w, max(w, budget / h))
+        h = min(frame_h, max(h, budget / w))
+    crop_w = max(req_w, int(w) // multiple * multiple)
+    crop_h = max(req_h, int(h) // multiple * multiple)
+
+    # Not worth cropping if it covers nearly the whole frame
+    if crop_w * crop_h >= 0.9 * frame_w * frame_h:
+        return None
+
+    # Center on the required region, shifting as needed to stay inside the frame
+    left = min(max(0, (x1 + x2 + 1 - crop_w) // 2), frame_w - crop_w)
+    top = min(max(0, (y1 + y2 + 1 - crop_h) // 2), frame_h - crop_h)
+    return (left, top, left + crop_w - 1, top + crop_h - 1)
+
+
+def fit_to_pixel_budget(size, budget_size, multiple=8):
+    """
+    Processing size for a (width, height) crop: native if it fits within the area of
+    budget_size, otherwise downscaled to fit. Aligned down to `multiple`.
+    """
+    w, h = size
+    scale = min(1.0, (budget_size[0] * budget_size[1] / (w * h)) ** 0.5)
+    return (max(multiple, int(w * scale) // multiple * multiple),
+            max(multiple, int(h * scale) // multiple * multiple))
+
+
 # .........................................................................................
 # Mask postprocessing utilities
 # .........................................................................................
