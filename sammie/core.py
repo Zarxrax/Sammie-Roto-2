@@ -903,7 +903,8 @@ def find_mask_bbox(frame_numbers, object_ids, object_id_filter=None,
 def compute_matting_crop_rect(bbox, frame_size, buffer=0.10):
     """
     Turn a tight mask bounding box into a crop window for matting: a small buffer
-    (at least 32px per side), snapped outward to multiples of 8.
+    (at least 32px per side), with a size that is a multiple of 8 where the frame
+    allows, so that the crop doesn't need to be resampled for the model.
 
     Returns (x1, y1, x2, y2) pixel-inclusive, or None if the full frame should be used.
     """
@@ -919,9 +920,11 @@ def compute_matting_crop_rect(bbox, frame_size, buffer=0.10):
     x1, y1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
     x2, y2 = min(frame_w - 1, x2 + pad_x), min(frame_h - 1, y2 + pad_y)
 
-    return ((x1 // 8) * 8, (y1 // 8) * 8,
-            min(frame_w - 1, ((x2 + 7) // 8) * 8),
-            min(frame_h - 1, ((y2 + 7) // 8) * 8))
+    # Grow the size to a multiple of 8, shifting as needed to stay inside the frame
+    crop_w = min(frame_w, (x2 - x1 + 8) // 8 * 8)
+    crop_h = min(frame_h, (y2 - y1 + 8) // 8 * 8)
+    left, top = min(x1, frame_w - crop_w), min(y1, frame_h - crop_h)
+    return (left, top, left + crop_w - 1, top + crop_h - 1)
 
 
 def crop_and_resize(image, crop_rect, process_size, mask=False):
