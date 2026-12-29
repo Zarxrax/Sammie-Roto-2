@@ -205,7 +205,7 @@ class VideoExportWorker(BaseExportWorker):
     
     def _export_single(self, output_path: str, object_id: int, 
                       progress_offset: int = 0, total_progress_steps: int = None):
-        """Export a single video file"""
+        """Export a single video file. If it fails or is cancelled, the incomplete file is deleted."""
         if total_progress_steps is None:
             total_progress_steps = self.export_frame_count
         
@@ -251,14 +251,22 @@ class VideoExportWorker(BaseExportWorker):
         
         for key, value in codec_options.items():
             stream.options[key] = value
+
+        writing = False  # until then, a file that is being replaced is still intact
+
+        def write(packets):
+            nonlocal writing
+            for packet in packets:
+                if not writing:
+                    container.start_encoding()  # creates the file, or fails without touching it
+                    writing = True
+                container.mux(packet)
+
         try:
             pts_counter = 0
             for i, frame_num in enumerate(range(self.start_frame, self.end_frame + 1)):
 
                 if self.should_cancel:
-                    container.close()
-                    if os.path.exists(output_path):
-                        os.remove(output_path)
                     raise InterruptedError("Export was cancelled by user")
                 
                 # Get frame data
@@ -306,8 +314,7 @@ class VideoExportWorker(BaseExportWorker):
                 pts_counter += 1
 
                 # Encode and write
-                for packet in stream.encode(av_frame):
-                    container.mux(packet)
+                write(stream.encode(av_frame))
 
                 # Update progress
                 current_progress_step = progress_offset + i + 1
@@ -315,10 +322,16 @@ class VideoExportWorker(BaseExportWorker):
                 self.progress_updated.emit(progress)
             
             # Flush remaining frames
-            for packet in stream.encode():
-                container.mux(packet)
-        finally:
+            write(stream.encode())
             container.close()
+        except BaseException:
+            try:
+                container.close()
+            except Exception:
+                pass  # e.g. the disk is full; the first error is the one to report
+            if writing:
+                self._cleanup_files([output_path])
+            raise
     
     @staticmethod
     def _convert_fps_to_fraction(fps: float) -> Fraction:

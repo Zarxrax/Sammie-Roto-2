@@ -289,11 +289,12 @@ class RemovalManager(core.CallbackMixin):
             chunk_frames += [chunk_frames[-1]] * pad_frames
             chunk_masks += [chunk_masks[-1]] * pad_frames
 
-            frames_tensor = torch.from_numpy(np.stack(chunk_frames)).half().to(device)
-            masks_tensor = torch.from_numpy(np.stack(chunk_masks)).half().to(device)[:, :, :, None]
-
-            QApplication.processEvents()
+            frames_tensor = masks_tensor = None
             try:
+                frames_tensor = torch.from_numpy(np.stack(chunk_frames)).half().to(device)
+                masks_tensor = torch.from_numpy(np.stack(chunk_masks)).half().to(device)[:, :, :, None]
+
+                QApplication.processEvents()
                 with torch.autocast(device_type=device_type, enabled=False), torch.no_grad():
                     output = self.pipe(
                         images=frames_tensor,
@@ -304,7 +305,7 @@ class RemovalManager(core.CallbackMixin):
                         num_inference_steps=minimax_steps,
                         generator=torch.Generator(device=device).manual_seed(42),
                     ).frames[0]
-            except RuntimeError as e:
+            except Exception as e:
                 progress_dialog.close()
                 if "cancelled" in str(e).lower():
                     print("User cancelled MiniMax processing.")
@@ -328,7 +329,7 @@ class RemovalManager(core.CallbackMixin):
                         if len(chunks) > 1:
                             filled[index] = np.where(masks[index][:, :, None] > 0.5,
                                                      result * 2.0 - 1.0, frames[index]).astype(np.float32)
-            except OSError:
+            except Exception:
                 progress_dialog.close()
                 raise
 
@@ -719,7 +720,7 @@ class RemovalManager(core.CallbackMixin):
             progress_dialog.close()
             self.unload_propainterx_model()
             return 0
-        except (RuntimeError, OSError):
+        except Exception:  # not only RuntimeError: numpy raises MemoryError if the RAM is full
             self.propagated = False
             progress_dialog.close()
             self.unload_propainterx_model()
