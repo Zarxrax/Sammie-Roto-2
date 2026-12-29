@@ -1071,7 +1071,7 @@ class VideoMaMaManager(MattingManager):
             return 1
 
     def _load_batch(self, abs_start, abs_end, object_id, extension,
-                    combine_ids=None, crop_rect=None):
+                    combine_ids=None, crop_rect=None, process_size=None):
         """
         Load a single batch window of frames and masks from disk, resized using
         the same proportional downscaling as MatAnyone (matany_res setting).
@@ -1089,8 +1089,9 @@ class VideoMaMaManager(MattingManager):
             object_id:   Object ID for mask lookup (ignored when combine_ids is set)
             extension:   Frame file extension
             combine_ids: Optional list of object IDs to union into a single mask
-            crop_rect:   Optional (x1, y1, x2, y2) from core.compute_mask_bounding_box.
+            crop_rect:   Optional (x1, y1, x2, y2) from core.compute_matting_crop_rect.
                          When set, frames and masks are cropped before resizing.
+            process_size: (width, height) to resize the crop to
  
         Returns:
             tuple: (cond_frames, mask_frames, valid)
@@ -1111,8 +1112,9 @@ class VideoMaMaManager(MattingManager):
             frame = cv2.imread(frame_path)
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             if crop_rect is not None:
-                frame = core.apply_crop(frame, crop_rect)
-            frame = self._resize_image(frame)
+                frame = core.crop_and_resize(frame, crop_rect, process_size)
+            else:
+                frame = self._resize_image(frame)
             resized_h, resized_w = frame.shape[:2]
  
             # Load mask — union across all combine_ids in memory, or single object from disk
@@ -1220,22 +1222,41 @@ class VideoMaMaManager(MattingManager):
         # Compute a single crop rect covering all mask extents across the full frame range.
         # This is done once before any batch processing so every batch uses an identical
         # spatial region, keeping output consistent across chunk boundaries.
-        object_ids_for_bbox = combine_ids if combine_ids is not None else [object_id]
         progress_dialog.setLabelText(f"{core.object_label(object_id).capitalize()}: Finding region of interest...")
         QApplication.processEvents()
 
-        crop_rect = core.compute_mask_bounding_box(
-            frame_range=range(start_frame, end_frame + 1),
-            object_ids=object_ids_for_bbox,
-            combine_ids=combine_ids,
+        label = core.object_label(object_id).capitalize()
+
+        def on_bbox_progress(done, total):
+            progress_dialog.setLabelText(f"{label}: Finding region of interest... ({done}/{total})")
+            QApplication.processEvents()
+            return not progress_dialog.wasCanceled()
+
+        bbox = core.find_mask_bbox(
+            range(start_frame, end_frame + 1),
+            combine_ids or self._all_object_ids,
+            object_id_filter=None if combine_ids else object_id,
+            on_progress=on_bbox_progress,
+            stop_when=lambda box: core.compute_matting_crop_rect(box, (original_w, original_h)) is None,
         )
+        if bbox is False:
+            return None
+        crop_rect = core.compute_matting_crop_rect(bbox, (original_w, original_h))
+        process_size = None
 
         if crop_rect is not None:
             cx1, cy1, cx2, cy2 = crop_rect
-            pbar.write(f"{core.object_label(object_id).capitalize()}: crop rect ({cx1}, {cy1}) -> ({cx2}, {cy2})  "
-                  f"[{cx2 - cx1 + 1}x{cy2 - cy1 + 1} of {original_w}x{original_h}]")
+            crop_w, crop_h = cx2 - cx1 + 1, cy2 - cy1 + 1
+            # The crop may use as many pixels as the full frame would at this resolution
+            budget_size = core.limited_size(
+                original_w, original_h, settings_mgr.get_session_setting("matany_res", 0),
+                multiple=8, zero_means_unlimited=True)
+            process_size = core.fit_to_pixel_budget((crop_w, crop_h), budget_size, multiple=8)
+            pbar.write(f"{label}: crop rect ({cx1}, {cy1}) -> ({cx2}, {cy2})  "
+                  f"[{crop_w}x{crop_h} of {original_w}x{original_h}], "
+                  f"processing at {process_size[0]}x{process_size[1]}")
         else:
-            pbar.write(f"{core.object_label(object_id).capitalize()}: Processing full frame")
+            pbar.write(f"{label}: Processing full frame")
  
         windows = self._generate_windows(frames_to_process, batch_size, overlap)
         batches_completed = 0
@@ -1267,7 +1288,8 @@ class VideoMaMaManager(MattingManager):
  
             cond_frames, mask_frames, valid = self._load_batch(
                 abs_start, abs_end, object_id, extension,
-                combine_ids=combine_ids, crop_rect=crop_rect
+                combine_ids=combine_ids, crop_rect=crop_rect,
+                process_size=process_size
             )
  
             if not valid:

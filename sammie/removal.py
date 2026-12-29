@@ -120,26 +120,23 @@ class RemovalManager(core.CallbackMixin):
         object_ids = sorted(set(p['object_id'] for p in points if 'object_id' in p))
         progress_dialog.setLabelText("Finding region of interest...")
 
-        x1 = y1 = x2 = y2 = None
-        for frame_number in range(start_frame, end_frame + 1):
-            QApplication.processEvents()
-            if progress_dialog.wasCanceled():
-                return False
-            mask = core.load_postprocessed_masks_for_frame(
-                frame_number, object_ids, return_combined=True
-            )
-            if mask is None or not np.any(mask):
-                continue
-            bx, by, bw, bh = cv2.boundingRect((mask > 0).astype(np.uint8))
-            x1 = bx if x1 is None else min(x1, bx)
-            y1 = by if y1 is None else min(y1, by)
-            x2 = bx + bw - 1 if x2 is None else max(x2, bx + bw - 1)
-            y2 = by + bh - 1 if y2 is None else max(y2, by + bh - 1)
+        frame_w, frame_h = core.VideoInfo.width, core.VideoInfo.height
 
-        if x1 is None:
+        def on_progress(done, total):
+            progress_dialog.setLabelText(f"Finding region of interest... ({done}/{total})")
+            QApplication.processEvents()
+            return not progress_dialog.wasCanceled()
+
+        def too_large(box):
+            return (box[2] - box[0] + 1) * (box[3] - box[1] + 1) >= 0.9 * frame_w * frame_h
+
+        bbox = core.find_mask_bbox(range(start_frame, end_frame + 1), object_ids,
+                                   on_progress=on_progress, stop_when=too_large)
+        if bbox is False:
+            return False
+        if bbox is None:
             return None, None
 
-        frame_w, frame_h = core.VideoInfo.width, core.VideoInfo.height
         blank = np.zeros((frame_h, frame_w), dtype=np.uint8)
         full_h, full_w = resize_fn(blank, mask=True).shape[:2]
 
@@ -148,7 +145,7 @@ class RemovalManager(core.CallbackMixin):
         margin = max(0, inpaint_grow + self.COMPOSITE_GROW) + self.FEATHER_RADIUS
 
         crop_rect = core.compute_inpaint_crop_rect(
-            (x1, y1, x2, y2), (frame_w, frame_h), (full_w, full_h), margin, multiple=multiple
+            bbox, (frame_w, frame_h), (full_w, full_h), margin, multiple=multiple
         )
         if crop_rect is None:
             print("Crop to object: region is too large to benefit, processing full frame")
@@ -164,11 +161,7 @@ class RemovalManager(core.CallbackMixin):
         """Apply the crop (if any) and resize a frame or mask to the processing size."""
         if crop_rect is None:
             return resize_fn(image, mask=mask)
-        image = core.apply_crop(image, crop_rect)
-        if (image.shape[1], image.shape[0]) != process_size:
-            interpolation = cv2.INTER_NEAREST if mask else cv2.INTER_AREA
-            return cv2.resize(image, process_size, interpolation=interpolation)
-        return np.ascontiguousarray(image)
+        return core.crop_and_resize(image, crop_rect, process_size, mask=mask)
 
     # The paste-back mask is grown by this much beyond the mask the model removed, then
     # blurred. One pixel more than the blur radius keeps the removed area fully filled.
