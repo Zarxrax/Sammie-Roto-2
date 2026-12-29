@@ -318,18 +318,16 @@ class RemovalManager(core.CallbackMixin):
             progress_dialog.setLabelText("Saving frames...")
             QApplication.processEvents()
             try:
-                for index in range(new_start, chunk_end):
-                    result = output[index - chunk_start]
-                    frame_number = start_frame + index
-                    composited = self.composite_removal_over_original(
-                        np.uint8(result * 255), frame_number, points, crop_rect=crop_rect)
-                    output_path = os.path.join(core.removal_dir, f"{frame_number:05d}.{extension}")
-                    core.imwrite(output_path, cv2.cvtColor(composited, cv2.COLOR_RGB2BGR))
+                with core.BackgroundTasks() as saver:
+                    for index in range(new_start, chunk_end):
+                        result = output[index - chunk_start]
+                        saver.submit(self._save_removal_frame, np.uint8(result * 255),
+                                     start_frame + index, points, extension, crop_rect)
 
-                    # Keep real pixels outside the mask, so color shifts don't carry over
-                    if len(chunks) > 1:
-                        filled[index] = np.where(masks[index][:, :, None] > 0.5,
-                                                 result * 2.0 - 1.0, frames[index]).astype(np.float32)
+                        # Keep real pixels outside the mask, so color shifts don't carry over
+                        if len(chunks) > 1:
+                            filled[index] = np.where(masks[index][:, :, None] > 0.5,
+                                                     result * 2.0 - 1.0, frames[index]).astype(np.float32)
             except OSError:
                 progress_dialog.close()
                 raise
@@ -411,6 +409,12 @@ class RemovalManager(core.CallbackMixin):
         print(f"Loaded {len(frames)} frames and masks into memory.")
         return frames, masks
 
+    def _save_removal_frame(self, frame, frame_number, points, extension, crop_rect=None):
+        """Composite one processed RGB uint8 frame and write it. Safe to run on a worker thread."""
+        composited = self.composite_removal_over_original(frame, frame_number, points, crop_rect=crop_rect)
+        output_path = os.path.join(core.removal_dir, f"{frame_number:05d}.{extension}")
+        core.imwrite(output_path, cv2.cvtColor(composited, cv2.COLOR_RGB2BGR))
+
     def composite_removal_over_original(self, processed_frame, frame_number, points, crop_rect=None):
         """
         Composite a processed removal frame over the original full-resolution frame.
@@ -467,17 +471,21 @@ class RemovalManager(core.CallbackMixin):
         feather_radius = self.FEATHER_RADIUS
         mask_feathered = cv2.GaussianBlur(original_mask, (feather_radius * 2 + 1, feather_radius * 2 + 1), 0)
 
-        # Convert mask to 3-channel and normalize to [0, 1]
-        mask_3channel = np.stack([mask_feathered] * 3, axis=-1).astype(np.float32) / 255.0
+        # Only pixels under the feathered mask can change, so blend just that box
+        x, y, w, h = cv2.boundingRect(mask_feathered)
+        if w == 0:
+            return original_frame
+        box = (slice(y, y + h), slice(x, x + w))
+        alpha = mask_feathered[box][:, :, None].astype(np.float32) / 255.0
 
         # Composite in floating point to avoid precision loss
-        composited_float = (frame_restored.astype(np.float32) * mask_3channel +
-                            original_frame.astype(np.float32) * (1 - mask_3channel))
+        composited_float = (frame_restored[box].astype(np.float32) * alpha +
+                            original_frame[box].astype(np.float32) * (1 - alpha))
 
-        # Convert back to uint8
-        composited = np.clip(composited_float, 0, 255).astype(np.uint8)
+        # Convert back to uint8 (original_frame was loaded for this call, so edit it in place)
+        original_frame[box] = np.clip(composited_float, 0, 255).astype(np.uint8)
 
-        return composited
+        return original_frame
 
     def resize_image_minimax(self, image, mask=False):
         """
@@ -695,18 +703,16 @@ class RemovalManager(core.CallbackMixin):
             QApplication.processEvents()
             return progress_dialog.wasCanceled()
 
-        def on_frame_done(idx, frame):
-            frame_number = start_frame + idx
-            composited = self.composite_removal_over_original(frame, frame_number, points,
-                                                              crop_rect=crop_rect)
-            output_path = os.path.join(core.removal_dir, f"{frame_number:05d}.{extension}")
-            frame_bgr = cv2.cvtColor(composited, cv2.COLOR_RGB2BGR)
-            core.imwrite(output_path, frame_bgr)
-
         try:
-            self.propainterx_pipeline.run(
-                frames, masks, on_progress=on_progress, on_frame_done=on_frame_done, should_cancel=should_cancel
-            )
+            with core.BackgroundTasks() as saver:
+                def on_frame_done(idx, frame):
+                    saver.submit(self._save_removal_frame, frame, start_frame + idx,
+                                 points, extension, crop_rect)
+
+                self.propainterx_pipeline.run(
+                    frames, masks, on_progress=on_progress, on_frame_done=on_frame_done,
+                    should_cancel=should_cancel
+                )
         except CancelledError:
             print("User cancelled ProPainterX processing.")
             self.propagated = False

@@ -4,6 +4,7 @@ import os
 import numpy as np
 import torch
 import warnings
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from sammie.settings_manager import get_settings_manager
@@ -317,6 +318,35 @@ class PointManager(CallbackMixin):
 # .........................................................................................
 # Frame / mask loading utilities
 # .........................................................................................
+
+class BackgroundTasks:
+    """
+    Run save jobs on a few threads with a bounded queue. submit() blocks while the
+    queue is full, which limits RAM use. A failed job's exception is raised from a
+    later submit(), or when the with block ends.
+    """
+    def __init__(self, workers=None, max_pending=None):
+        workers = workers or min(4, os.cpu_count() or 1)
+        self.max_pending = max_pending or workers * 2
+        self._pool = ThreadPoolExecutor(workers)
+        self._pending = deque()
+
+    def submit(self, fn, *args):
+        if len(self._pending) >= self.max_pending:
+            self._pending.popleft().result()
+        self._pending.append(self._pool.submit(fn, *args))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        # Frames already queued are finished even if the run was cancelled
+        self._pool.shutdown(wait=True)
+        if exc_type is None:
+            for future in self._pending:
+                future.result()
+        return False
+
 
 def get_frame_extension():
     """Get the frame file extension from session settings, fallback to PNG"""
