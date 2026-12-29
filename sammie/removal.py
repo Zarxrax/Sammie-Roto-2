@@ -304,11 +304,8 @@ class RemovalManager(core.CallbackMixin):
                 chunk_frames += [to_model_range(frame) for frame in frames]
                 chunk_masks = [np.zeros_like(masks[0])] * context_count + masks
 
-                # The model needs 4n+1 frames. Chunk lengths already are, so only a single pass is padded.
-                if len(chunks) == 1:
-                    pad_frames = (4 - (len(chunk_frames) % 4)) % 4 + 1
-                else:
-                    pad_frames = (1 - len(chunk_frames)) % 4
+                # The model needs 4n+1 frames
+                pad_frames = (1 - len(chunk_frames)) % 4 if len(chunk_frames) > 1 else 4
                 chunk_frames += [chunk_frames[-1]] * pad_frames
                 chunk_masks += [chunk_masks[-1]] * pad_frames
 
