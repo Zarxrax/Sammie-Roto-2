@@ -3050,7 +3050,7 @@ class MainWindow(QMainWindow):
                 video_path_for_session = self.settings_mgr.get_session_setting("video_file_path", file_path) or file_path
                 self.settings_mgr.update_video_info(
                     video_info.width, video_info.height, video_info.fps, video_info.total_frames, 
-                    video_info.color_space, video_path_for_session
+                    video_info.color_space, video_path_for_session, video_info.pixel_aspect
                 )
                 
                 # If png or jpg was loaded, set the frame format to override the app setting

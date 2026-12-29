@@ -95,6 +95,7 @@ class SessionSettings:
     video_fps: float = 0.0
     total_frames: int = 0
     color_space: int = 1    # 1=BT.709, 5=BT.601 etc.
+    pixel_aspect: str = "1"  # width / height of a pixel as a fraction, e.g. "64/45"
     in_point: int = None
     out_point: int = None
     sequence_start_frame: int = 0
@@ -369,13 +370,15 @@ class SettingsManager:
     
     # ==================== CONVENIENCE METHODS ====================
     
-    def update_video_info(self, width: int, height: int, fps: float, total_frames: int, color_space: int, video_path: str = ""):
+    def update_video_info(self, width: int, height: int, fps: float, total_frames: int, color_space: int, video_path: str = "",
+                          pixel_aspect: str = "1"):
         """Update video information in session settings"""
         self.session_settings.video_width = width
         self.session_settings.video_height = height
         self.session_settings.video_fps = fps
         self.session_settings.total_frames = total_frames
         self.session_settings.color_space = color_space
+        self.session_settings.pixel_aspect = pixel_aspect
         if video_path:
             self.session_settings.video_file_path = video_path
     
