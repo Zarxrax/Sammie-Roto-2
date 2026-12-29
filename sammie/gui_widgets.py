@@ -600,8 +600,7 @@ class PointTable(QTableWidget):
             # Replay points to regenerate masks for affected frames 
             points = self.parent_window.point_manager.get_all_points()
             self.parent_window.sam_manager.propagated = False
-            self.parent_window.matany_manager.propagated = False
-            self.parent_window.update_tracking_status()
+            self.parent_window.update_tracking_status()  # also marks matting and removal as stale
             self.parent_window.sam_manager.replay_points(points)
 
     def _update_delete_buttons(self):
