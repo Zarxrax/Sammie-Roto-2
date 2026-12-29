@@ -1032,76 +1032,6 @@ class ObjectRemovalTab(QWidget):
         
         row += 1
         
-        # VAE Tiling checkbox
-        params_layout.addWidget(QLabel("Use VAE Tiling:"), row, 0)
-        self.minimax_vae_tiling_checkbox = QCheckBox()
-        
-        vae_tiling = settings_mgr.get_session_setting("minimax_vae_tiling", False)
-        self.minimax_vae_tiling_checkbox.setChecked(vae_tiling)
-        self.minimax_vae_tiling_checkbox.setToolTip("If you get an out of memory error during the VAE decode step, try enabling this option. The VAE steps will take longer but use less VRAM.")
-        self.minimax_vae_tiling_checkbox.stateChanged.connect(
-            lambda state: settings_mgr.set_session_setting("minimax_vae_tiling", self.minimax_vae_tiling_checkbox.isChecked())
-        )
-        params_layout.addWidget(self.minimax_vae_tiling_checkbox, row, 1, 1, 2)
-
-        row += 1
-
-        # Chunk length and overlap for long clips
-        params_layout.addWidget(QLabel("Chunk Length:"), row, 0)
-        self.minimax_chunk_combo = QComboBox()
-        self.minimax_chunk_combo.addItems(["Off", "33", "49", "81", "121", "161"])
-        chunk = settings_mgr.get_session_setting("minimax_chunk", 81)
-        self.minimax_chunk_combo.setCurrentText(str(chunk) if chunk else "Off")
-        self.minimax_chunk_combo.setToolTip("Frames processed at once. Shorter chunks use less memory. Off processes the whole range in one pass.")
-        self.minimax_chunk_combo.currentTextChanged.connect(
-            lambda v: settings_mgr.set_session_setting("minimax_chunk", 0 if v == "Off" else int(v))
-        )
-        params_layout.addWidget(self.minimax_chunk_combo, row, 1, 1, 2)
-
-        row += 1
-
-        params_layout.addWidget(QLabel("Chunk Overlap:"), row, 0)
-        self.minimax_overlap_combo = QComboBox()
-        self.minimax_overlap_combo.addItems(["5", "9", "13", "17", "25"])
-        self.minimax_overlap_combo.setCurrentText(str(settings_mgr.get_session_setting("minimax_overlap", 9)))
-        self.minimax_overlap_combo.setToolTip("Already filled frames shown to the next chunk. More may improve consistency but is slower.")
-        self.minimax_overlap_combo.currentTextChanged.connect(
-            lambda v: settings_mgr.set_session_setting("minimax_overlap", int(v))
-        )
-        params_layout.addWidget(self.minimax_overlap_combo, row, 1, 1, 2)
-        
-        row += 1
-        
-        # Steps slider
-        default_steps = getattr(settings_mgr.app_settings, "default_minimax_steps", 6)
-        current_steps = settings_mgr.get_session_setting("minimax_steps", default_steps)
-        
-        label = ClickableLabel("Steps:")
-        label.setToolTip(f"Double-click to reset to default value ({default_steps})")
-        params_layout.addWidget(label, row, 0)
-        
-        self.minimax_steps_slider = QSlider(Qt.Horizontal)
-        self.minimax_steps_slider.setRange(4, 12)
-        self.minimax_steps_slider.setValue(current_steps)
-        self.minimax_steps_slider.setToolTip("Number of diffusion steps. Larger values are better quality but slower.")
-        params_layout.addWidget(self.minimax_steps_slider, row, 1)
-        
-        self.minimax_steps_value = QLabel(str(current_steps))
-        self.minimax_steps_value.setMinimumWidth(30)
-        self.minimax_steps_value.setAlignment(Qt.AlignCenter)
-        params_layout.addWidget(self.minimax_steps_value, row, 2)
-        
-        self.minimax_steps_slider.valueChanged.connect(
-            lambda v: self.minimax_steps_value.setText(str(v))
-        )
-        self.minimax_steps_slider.valueChanged.connect(
-            lambda v: settings_mgr.set_session_setting("minimax_steps", v)
-        )
-        
-        label.doubleClicked.connect(
-            lambda: self._reset_slider_to_default(self.minimax_steps_slider, default_steps)
-        )
-        
         minimax_layout.addWidget(params_group)
         layout.addWidget(self.minimax_params_group)
 
@@ -1138,17 +1068,6 @@ class ObjectRemovalTab(QWidget):
         index = self.minimax_resolution_combo.findText(resolution)
         if index >= 0:
             self.minimax_resolution_combo.setCurrentIndex(index)
-        
-        vae_tiling = settings_mgr.get_session_setting("minimax_vae_tiling", False)
-        self.minimax_vae_tiling_checkbox.setChecked(vae_tiling)
-        
-        chunk = settings_mgr.get_session_setting("minimax_chunk", 81)
-        self.minimax_chunk_combo.setCurrentText(str(chunk) if chunk else "Off")
-        self.minimax_overlap_combo.setCurrentText(str(settings_mgr.get_session_setting("minimax_overlap", 9)))
-
-        steps = settings_mgr.get_session_setting("minimax_steps", 6)
-        self.minimax_steps_slider.setValue(steps)
-        self.minimax_steps_value.setText(str(steps))
         
         # Load shared shrink/grow setting
         shrink_grow = settings_mgr.get_session_setting("inpaint_grow", 5)
@@ -1406,9 +1325,7 @@ class MainWindow(QMainWindow):
 
             # Connect MiniMax parameter controls
             removal_tab.minimax_resolution_combo.currentTextChanged.connect(lambda _: self._update_current_frame_display())
-            removal_tab.minimax_vae_tiling_checkbox.stateChanged.connect(lambda _: self._update_current_frame_display())
-            removal_tab.minimax_steps_slider.valueChanged.connect(lambda _: self._update_current_frame_display())
-            
+
             # Store reference to removal tab for status updates
             self.removal_tab = removal_tab
             # Initialize the button status
@@ -2013,6 +1930,10 @@ class MainWindow(QMainWindow):
                 if self.sam_manager.ready:
                     self.sam_manager.predictor.remove_object(self.sam_manager.inference_state, object_id)
                 self._invalidate_deduplication()
+                # The object is still part of these results. Mattes of the other objects stay valid.
+                self.removal_manager.propagated = False
+                if any(core.has_combined_matte(frame) for frame in core.matted_frame_numbers()):
+                    self.matany_manager.propagated = False
             if len(self.point_manager.points) == 0:
                 # Reset predictor when no points remain
                 if self.sam_manager.ready:
@@ -2572,10 +2493,6 @@ class MainWindow(QMainWindow):
         self.settings_mgr.set_app_setting("default_removal_crop", self.settings_mgr.get_session_setting("removal_crop", True))
         self.settings_mgr.set_app_setting("default_propainterx_resolution", self.settings_mgr.get_session_setting("propainterx_resolution", 480))
         self.settings_mgr.set_app_setting("default_minimax_resolution", self.settings_mgr.get_session_setting("minimax_resolution", 480))
-        self.settings_mgr.set_app_setting("default_minimax_vae_tiling", self.settings_mgr.get_session_setting("minimax_vae_tiling", False))
-        self.settings_mgr.set_app_setting("default_minimax_steps", self.settings_mgr.get_session_setting("minimax_steps", 6))
-        self.settings_mgr.set_app_setting("default_minimax_chunk", self.settings_mgr.get_session_setting("minimax_chunk", 81))
-        self.settings_mgr.set_app_setting("default_minimax_overlap", self.settings_mgr.get_session_setting("minimax_overlap", 9))
         
         if self.removal_tab.method_combo.currentText() == 'MiniMax-Remover':
             try:
@@ -2631,8 +2548,12 @@ class MainWindow(QMainWindow):
             # Clear deduplication, matting, and dedupe status when tracking is cleared
             if not self.sam_manager.propagated:
                 self._invalidate_deduplication()
-                self.matany_manager.propagated = False
-                self.removal_manager.propagated = False
+                if self.matany_manager.propagated:
+                    self.matany_manager.propagated = False
+                    self.update_matting_status()
+                if self.removal_manager.propagated:
+                    self.removal_manager.propagated = False
+                    self.update_removal_status()
             self.update_deduplicate_status()
 
     def _invalidate_deduplication(self):
@@ -3042,7 +2963,7 @@ class MainWindow(QMainWindow):
                 video_path_for_session = self.settings_mgr.get_session_setting("video_file_path", file_path) or file_path
                 self.settings_mgr.update_video_info(
                     video_info.width, video_info.height, video_info.fps, video_info.total_frames, 
-                    video_info.color_space, video_path_for_session
+                    video_info.color_space, video_path_for_session, video_info.pixel_aspect
                 )
                 
                 # If png or jpg was loaded, set the frame format to override the app setting
