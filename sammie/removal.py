@@ -247,20 +247,13 @@ class RemovalManager(core.CallbackMixin):
                 progress_dialog.close()
                 return 0
             crop_rect, process_size = plan
-            loaded = self._load_all_frames_and_masks(points, self.resize_image_minimax, inpaint_grow,
-                                                     start_frame, end_frame, progress_dialog,
-                                                     crop_rect=crop_rect, process_size=process_size)
-            if loaded is None:
-                progress_dialog.close()
-                return 0
-            frames, masks = loaded
         except Exception:
             progress_dialog.close()
             raise
 
         chunk_length = 81
         overlap = 9
-        chunks = self._plan_minimax_chunks(len(frames), chunk_length, overlap)
+        chunks = self._plan_minimax_chunks(frames_to_process, chunk_length, overlap)
         extension = core.get_frame_extension()
         device_type = device.type
         filled = {}  # frame index -> finished frame at model resolution, used as context
@@ -268,7 +261,7 @@ class RemovalManager(core.CallbackMixin):
         def to_model_range(frame):
             return frame.astype(np.float32) / 127.5 - 1.0
 
-        print(f"Running inference at {masks[0].shape[1]}x{masks[0].shape[0]} in {len(chunks)} chunk(s)...")
+        print(f"Running inference in {len(chunks)} chunk(s)...")
 
         for chunk_number, (chunk_start, new_start, chunk_end) in enumerate(chunks):
             if progress_dialog.wasCanceled():
@@ -286,8 +279,21 @@ class RemovalManager(core.CallbackMixin):
             # finished frames with nothing masked, so the model sees them as real background.
             context_count = new_start - chunk_start
             chunk_frames = [filled[i] for i in range(chunk_start, new_start)]
-            chunk_frames += [to_model_range(frame) for frame in frames[new_start:chunk_end]]
-            chunk_masks = [np.zeros_like(masks[0])] * context_count + masks[new_start:chunk_end]
+            # Only this chunk's new frames are loaded, so RAM use doesn't grow with clip length
+            try:
+                loaded = self._load_all_frames_and_masks(
+                    points, self.resize_image_minimax, inpaint_grow,
+                    start_frame + new_start, start_frame + chunk_end - 1, progress_dialog,
+                    crop_rect=crop_rect, process_size=process_size)
+            except Exception:
+                progress_dialog.close()
+                raise
+            if loaded is None:
+                progress_dialog.close()
+                return 0
+            frames, masks = loaded
+            chunk_frames += [to_model_range(frame) for frame in frames]
+            chunk_masks = [np.zeros_like(masks[0])] * context_count + masks
 
             # The model needs 4n+1 frames. Chunk lengths already are, so only a single pass is padded.
             if len(chunks) == 1:
@@ -335,8 +341,9 @@ class RemovalManager(core.CallbackMixin):
 
                         # Keep real pixels outside the mask, so color shifts don't carry over
                         if len(chunks) > 1:
-                            filled[index] = np.where(masks[index][:, :, None] > 127,
-                                                     result * 2.0 - 1.0, to_model_range(frames[index])).astype(np.float32)
+                            filled[index] = np.where(masks[index - new_start][:, :, None] > 127,
+                                                     result * 2.0 - 1.0,
+                                                     to_model_range(frames[index - new_start])).astype(np.float32)
             except Exception:
                 progress_dialog.close()
                 raise
@@ -344,7 +351,7 @@ class RemovalManager(core.CallbackMixin):
             # No later chunk reaches further back than one chunk length
             for index in [i for i in filled if i < chunk_end - chunk_length]:
                 del filled[index]
-            del output
+            del output, frames, masks, loaded, chunk_frames, chunk_masks
             core.DeviceManager.clear_cache()
 
         if frame_count == frames_to_process:  # only set propagated if the whole video was processed
