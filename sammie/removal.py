@@ -247,9 +247,13 @@ class RemovalManager(core.CallbackMixin):
                 progress_dialog.close()
                 return 0
             crop_rect, process_size = plan
-            frames, masks = self._load_all_frames_and_masks(points, inpaint_grow=inpaint_grow,
-                                                            start_frame=start_frame, end_frame=end_frame,
-                                                            crop_rect=crop_rect, process_size=process_size)
+            loaded = self._load_all_frames_and_masks(points, self.resize_image_minimax, inpaint_grow,
+                                                     start_frame, end_frame, progress_dialog,
+                                                     crop_rect=crop_rect, process_size=process_size)
+            if loaded is None:
+                progress_dialog.close()
+                return 0
+            frames, masks = loaded
         except Exception:
             progress_dialog.close()
             raise
@@ -260,6 +264,9 @@ class RemovalManager(core.CallbackMixin):
         extension = core.get_frame_extension()
         device_type = device.type
         filled = {}  # frame index -> finished frame at model resolution, used as context
+
+        def to_model_range(frame):
+            return frame.astype(np.float32) / 127.5 - 1.0
 
         print(f"Running inference at {masks[0].shape[1]}x{masks[0].shape[0]} in {len(chunks)} chunk(s)...")
 
@@ -278,7 +285,8 @@ class RemovalManager(core.CallbackMixin):
             # Frames before new_start were filled by an earlier chunk. They go in as
             # finished frames with nothing masked, so the model sees them as real background.
             context_count = new_start - chunk_start
-            chunk_frames = [filled[i] for i in range(chunk_start, new_start)] + frames[new_start:chunk_end]
+            chunk_frames = [filled[i] for i in range(chunk_start, new_start)]
+            chunk_frames += [to_model_range(frame) for frame in frames[new_start:chunk_end]]
             chunk_masks = [np.zeros_like(masks[0])] * context_count + masks[new_start:chunk_end]
 
             # The model needs 4n+1 frames. Chunk lengths already are, so only a single pass is padded.
@@ -292,7 +300,7 @@ class RemovalManager(core.CallbackMixin):
             frames_tensor = masks_tensor = None
             try:
                 frames_tensor = torch.from_numpy(np.stack(chunk_frames)).half().to(device)
-                masks_tensor = torch.from_numpy(np.stack(chunk_masks)).half().to(device)[:, :, :, None]
+                masks_tensor = torch.from_numpy(np.stack(chunk_masks) > 127).half().to(device)[:, :, :, None]
 
                 QApplication.processEvents()
                 with torch.autocast(device_type=device_type, enabled=False), torch.no_grad():
@@ -327,8 +335,8 @@ class RemovalManager(core.CallbackMixin):
 
                         # Keep real pixels outside the mask, so color shifts don't carry over
                         if len(chunks) > 1:
-                            filled[index] = np.where(masks[index][:, :, None] > 0.5,
-                                                     result * 2.0 - 1.0, frames[index]).astype(np.float32)
+                            filled[index] = np.where(masks[index][:, :, None] > 127,
+                                                     result * 2.0 - 1.0, to_model_range(frames[index])).astype(np.float32)
             except Exception:
                 progress_dialog.close()
                 raise
@@ -347,26 +355,25 @@ class RemovalManager(core.CallbackMixin):
         progress_dialog.close()
         return True
 
-    def _load_all_frames_and_masks(self, points_list, inpaint_grow=5, start_frame=0, end_frame=None,
-                                   crop_rect=None, process_size=None):
+    def _load_all_frames_and_masks(self, points_list, resize_fn, inpaint_grow, start_frame, end_frame,
+                                   progress_dialog, crop_rect=None, process_size=None):
         """
-        Load all frames and corresponding combined masks into memory, while resizing and processing.
-        Used for MiniMax-Remover object removal.
+        Load all frames and corresponding combined masks into memory, resized for the model.
+        They are kept as uint8, because float32 would need four times the RAM.
 
         Args:
             points_list (list): List of point dictionaries containing object_id and frame info.
-            inpaint_grow (int): Optional grow/shrink parameter for masks.
+            resize_fn: resize_image_minimax or resize_image_propainterx
+            inpaint_grow (int): Grow/shrink parameter for masks.
             start_frame (int): Starting frame (inclusive)
-            end_frame (int): Ending frame (inclusive). If None, process to end of video.
+            end_frame (int): Ending frame (inclusive)
+            progress_dialog: Shows the progress, and is checked for cancellation
 
         Returns:
-            tuple: (frames, masks)
-                - frames: list of np.ndarray (BGR images)
-                - masks: list of np.ndarray (uint8, single-channel)
+            tuple: (frames, masks), or None if the user cancelled
+                - frames: list of np.ndarray (uint8, HxWx3, RGB)
+                - masks: list of np.ndarray (uint8, HxW, {0, 255})
         """
-        frame_count = core.VideoInfo.total_frames
-        if end_frame is None:
-            end_frame = frame_count - 1
         extension = core.get_frame_extension()
 
         # Get all unique object IDs
@@ -377,8 +384,17 @@ class RemovalManager(core.CallbackMixin):
 
         frames = []
         masks = []
+        total = end_frame - start_frame + 1
 
-        for frame_number in range(start_frame, end_frame + 1):
+        for i, frame_number in enumerate(range(start_frame, end_frame + 1)):
+            progress_dialog.setLabelText(f"Loading frames and masks... ({i}/{total})")
+            if progress_dialog.maximum() > 0:
+                progress_dialog.setValue(int(i / total * 100))
+            QApplication.processEvents()
+            if progress_dialog.wasCanceled():
+                print("User cancelled while loading frames.")
+                return None
+
             frame_path = os.path.join(core.frames_dir, f"{frame_number:05d}.{extension}")
 
             # Load frame
@@ -397,12 +413,10 @@ class RemovalManager(core.CallbackMixin):
             if inpaint_grow != 0:
                 combined_mask = core.grow_shrink(combined_mask, inpaint_grow)
 
-            # Crop, resize and normalize frame and mask
-            frame = self._resize_for_model(frame, self.resize_image_minimax, crop_rect, process_size)
-            frame = frame.astype(np.float32) / 127.5 - 1.0
-            combined_mask = self._resize_for_model(combined_mask, self.resize_image_minimax,
-                                                   crop_rect, process_size, mask=True)
-            combined_mask = (combined_mask.astype(np.float32) / 255.0 > 0.5).astype(np.float32)
+            # Crop and resize frame and mask
+            frame = self._resize_for_model(frame, resize_fn, crop_rect, process_size)
+            combined_mask = self._resize_for_model(combined_mask, resize_fn, crop_rect, process_size, mask=True)
+            combined_mask = ((combined_mask > 127) * 255).astype(np.uint8)
 
             frames.append(frame)
             masks.append(combined_mask)
@@ -550,65 +564,6 @@ class RemovalManager(core.CallbackMixin):
         max_size = settings_mgr.get_session_setting("propainterx_resolution", 720)
         return core.resize_to_limit(image, max_size, multiple=8, mask=mask)
 
-    def _load_all_frames_and_masks_propainterx(self, points_list, inpaint_grow=0, start_frame=0, end_frame=None, on_progress=None,
-                                               crop_rect=None, process_size=None):
-        """
-        Load all frames and corresponding combined masks into memory, resized for ProPainterX.
-        Unlike the MiniMax loader, frames/masks are left as raw uint8 (ProPainterX's own
-        pipeline handles normalization and mask dilation internally).
-
-        on_progress: optional callable(done, total) called periodically as frames load.
-
-        Returns:
-            tuple: (frames, masks)
-                - frames: list of np.ndarray (uint8, HxWx3, RGB)
-                - masks: list of np.ndarray (uint8, HxW, {0, 255})
-        """
-        frame_count = core.VideoInfo.total_frames
-        if end_frame is None:
-            end_frame = frame_count - 1
-        extension = core.get_frame_extension()
-
-        object_ids = sorted(list(set(p['object_id'] for p in points_list if 'object_id' in p)))
-        if not object_ids:
-            print("No objects found — returning empty frame/mask arrays.")
-            return [], []
-
-        frames = []
-        masks = []
-        total = end_frame - start_frame + 1
-
-        for i, frame_number in enumerate(range(start_frame, end_frame + 1)):
-            if on_progress is not None:
-                on_progress(i, total)
-
-            frame_path = os.path.join(core.frames_dir, f"{frame_number:05d}.{extension}")
-
-            frame = cv2.imread(frame_path)
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-            # Combine postprocessed masks for all objects on this frame (falls back to an
-            # all-black mask, matching the frame's shape, if none are found)
-            combined_mask = core.load_postprocessed_masks_for_frame(
-                frame_number, object_ids, return_combined=True
-            )
-            if combined_mask is None:
-                combined_mask = np.zeros(frame.shape[:2], np.uint8)
-
-            if inpaint_grow != 0:
-                combined_mask = core.grow_shrink(combined_mask, inpaint_grow)
-
-            frame = self._resize_for_model(frame, self.resize_image_propainterx, crop_rect, process_size)
-            combined_mask = self._resize_for_model(combined_mask, self.resize_image_propainterx,
-                                                   crop_rect, process_size, mask=True)
-            combined_mask = ((combined_mask > 127) * 255).astype(np.uint8)
-
-            frames.append(frame)
-            masks.append(combined_mask)
-
-        print(f"Loaded {len(frames)} frames and masks into memory.")
-        return frames, masks
-
     def run_object_removal_propainterx(self, points, parent_window=None):
         """
         Run ProPainterX (inpainting) on all frames.
@@ -661,12 +616,6 @@ class RemovalManager(core.CallbackMixin):
 
         print("Loading frames and masks...")
 
-        def on_load_progress(done, total):
-            percent = int((done / total) * 100) if total else 100
-            progress_dialog.setLabelText(f"Loading frames and masks... ({done}/{total})")
-            progress_dialog.setValue(percent)
-            QApplication.processEvents()
-
         try:
             plan = self._plan_crop(points, start_frame, end_frame, self.resize_image_propainterx, 8,
                                    inpaint_grow, progress_dialog)
@@ -674,10 +623,13 @@ class RemovalManager(core.CallbackMixin):
                 progress_dialog.close()
                 return 0
             crop_rect, process_size = plan
-            frames, masks = self._load_all_frames_and_masks_propainterx(
-                points, inpaint_grow=inpaint_grow, start_frame=start_frame, end_frame=end_frame,
-                on_progress=on_load_progress, crop_rect=crop_rect, process_size=process_size,
-            )
+            loaded = self._load_all_frames_and_masks(points, self.resize_image_propainterx, inpaint_grow,
+                                                     start_frame, end_frame, progress_dialog,
+                                                     crop_rect=crop_rect, process_size=process_size)
+            if loaded is None:
+                progress_dialog.close()
+                return 0
+            frames, masks = loaded
         except Exception:
             progress_dialog.close()
             raise
