@@ -146,7 +146,7 @@ class RemovalManager(core.CallbackMixin):
         margin = max(0, inpaint_grow + self.COMPOSITE_GROW) + self.FEATHER_RADIUS
 
         crop_rect = core.compute_inpaint_crop_rect(
-            bbox, (frame_w, frame_h), (full_w, full_h), margin, multiple=multiple
+            bbox, (frame_w, frame_h), margin, multiple=multiple
         )
         if crop_rect is None:
             tqdm.write("Crop to object: region is too large to benefit, processing full frame")
