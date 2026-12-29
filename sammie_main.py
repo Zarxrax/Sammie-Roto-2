@@ -860,15 +860,17 @@ class ObjectRemovalTab(QWidget):
 
         if method == "MiniMax-Remover":
             instruction_content = """
-            • You first need to <b>run tracking in the Segmentation tab</b>, so a mask is on every frame.<br>
+            • <b>Run tracking in the Segmentation tab</b>, so a mask is on every frame.<br>
             • MiniMax-Remover uses a video diffusion model to fill in the masked areas.<br>
+            • MiniMax-Remover can be significantly slower than ProPainterX.<br>
             • MiniMax-Remover is licensed under <a href="https://spdx.org/licenses/CC-BY-NC-4.0">CC-BY-NC-4.0</a>.<br>
             """
 
         elif method == "ProPainterX":
             instruction_content = """
-            • You first need to <b>run tracking in the Segmentation tab</b>, so a mask is on every frame.<br>
-            • ProPainterX attempts to patch masked regions based on surrounding frames. It works better on moving objects than on static ones.<br>
+            • <b>Run tracking in the Segmentation tab</b>, so a mask is on every frame.<br>
+            • ProPainterX attempts to patch masked regions based on surrounding frames. <br>
+            • ProPainterX works better on moving objects than on static ones.<br>
             • ProPainterX is free for non-commercial use, requires <a href="https://github.com/sczhou/ProPainter?tab=License-1-ov-file">permission for commercial use</a>.<br>
             """
 
@@ -934,7 +936,7 @@ class ObjectRemovalTab(QWidget):
         shrink_grow_layout.addWidget(label, 0, 0)
         
         self.shrink_grow_slider = QSlider(Qt.Horizontal)
-        self.shrink_grow_slider.setRange(-20, 20)
+        self.shrink_grow_slider.setRange(-50, 50)
         self.shrink_grow_slider.setValue(current_grow)
         self.shrink_grow_slider.setToolTip("Shrink (erode) or grow (dilate) the mask before inpainting. This is additive to the same setting on the Segmentation tab.")
         shrink_grow_layout.addWidget(self.shrink_grow_slider, 0, 1)
@@ -958,7 +960,7 @@ class ObjectRemovalTab(QWidget):
         self.removal_crop_checkbox = QCheckBox()
         self.removal_crop_checkbox.setChecked(settings_mgr.get_session_setting("removal_crop", True))
         self.removal_crop_checkbox.setToolTip(
-            "Only process the region around the masked objects, which keeps more detail at high resolutions."
+            "Only process the region around the masked objects. Keeps more detail at high resolutions, but reduces context around the object."
         )
         self.removal_crop_checkbox.stateChanged.connect(
             lambda _: settings_mgr.set_session_setting("removal_crop", self.removal_crop_checkbox.isChecked())
@@ -982,7 +984,7 @@ class ObjectRemovalTab(QWidget):
         # Internal Resolution
         params_layout.addWidget(QLabel("Internal Resolution:"), 0, 0)
         self.propainterx_resolution_combo = QComboBox()
-        self.propainterx_resolution_combo.addItems(["352", "480", "720", "1080"])
+        self.propainterx_resolution_combo.addItems(["352", "480", "576", "720", "1080"])
 
         current_resolution = str(settings_mgr.get_session_setting("propainterx_resolution", 480))
         index = self.propainterx_resolution_combo.findText(current_resolution)
@@ -1014,7 +1016,7 @@ class ObjectRemovalTab(QWidget):
         # Internal Resolution
         params_layout.addWidget(QLabel("Internal Resolution:"), row, 0)
         self.minimax_resolution_combo = QComboBox()
-        self.minimax_resolution_combo.addItems(["352", "480", "720", "1080"])
+        self.minimax_resolution_combo.addItems(["352", "480", "576", "720", "1080"])
         
         current_resolution = str(settings_mgr.get_session_setting("minimax_resolution", 480))
         index = self.minimax_resolution_combo.findText(current_resolution)
