@@ -28,7 +28,7 @@ class RemovalManager(core.CallbackMixin):
         from minimax_remover.transformer_minimax_remover import Transformer3DModel
 
         settings_mgr = get_settings_manager()
-        minimax_vae_tiling = settings_mgr.get_session_setting("minimax_vae_tiling", False)
+        minimax_vae_tiling = True
         core.DeviceManager.clear_cache()
         device = core.DeviceManager.get_device()
 
@@ -209,7 +209,7 @@ class RemovalManager(core.CallbackMixin):
         print(f"Processing removal from frame {start_frame} to {end_frame} ({frames_to_process} frames)")
 
         # Get settings
-        minimax_steps = settings_mgr.get_session_setting("minimax_steps", 6)
+        minimax_steps = 6
         inpaint_grow = settings_mgr.get_session_setting("inpaint_grow", 0)
 
         # Create progress dialog
@@ -254,8 +254,8 @@ class RemovalManager(core.CallbackMixin):
             progress_dialog.close()
             raise
 
-        chunk_length = settings_mgr.get_session_setting("minimax_chunk", 81)
-        overlap = settings_mgr.get_session_setting("minimax_overlap", 9)
+        chunk_length = 81
+        overlap = 9
         chunks = self._plan_minimax_chunks(len(frames), chunk_length, overlap)
         extension = core.get_frame_extension()
         device_type = device.type

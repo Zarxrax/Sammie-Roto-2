@@ -53,11 +53,7 @@ class ApplicationSettings:
     default_removal_method: str = "MiniMax-Remover"
     default_inpaint_grow: int = 5
     default_removal_crop: bool = True
-    default_minimax_steps: int = 6
-    default_minimax_chunk: int = 81
-    default_minimax_overlap: int = 9
     default_minimax_resolution: int = 480
-    default_minimax_vae_tiling: bool = False
     default_propainterx_resolution: int = 480
     
     # Playback
@@ -133,11 +129,7 @@ class SessionSettings:
     removal_method: str = "MiniMax-Remover"
     inpaint_grow: int = 0
     removal_crop: bool = True
-    minimax_steps: int = 6
-    minimax_chunk: int = 81
-    minimax_overlap: int = 9
     minimax_resolution: int = 480
-    minimax_vae_tiling: bool = False
     propainterx_resolution: int = 480
     
     # Selected objects
@@ -332,11 +324,7 @@ class SettingsManager:
             removal_method=self.app_settings.default_removal_method,
             inpaint_grow=self.app_settings.default_inpaint_grow,
             removal_crop=self.app_settings.default_removal_crop,
-            minimax_steps=self.app_settings.default_minimax_steps,
-            minimax_chunk=self.app_settings.default_minimax_chunk,
-            minimax_overlap=self.app_settings.default_minimax_overlap,
             minimax_resolution=self.app_settings.default_minimax_resolution,
-            minimax_vae_tiling=self.app_settings.default_minimax_vae_tiling,
             propainterx_resolution=self.app_settings.default_propainterx_resolution,
             selected_object_id=self.app_settings.default_object_id,
             created_timestamp=timestamp,
@@ -420,11 +408,7 @@ class SettingsManager:
         return {
             'inpaint_grow': self.session_settings.inpaint_grow,
             'removal_crop': self.session_settings.removal_crop,
-            'minimax_steps': self.session_settings.minimax_steps,
-            'minimax_chunk': self.session_settings.minimax_chunk,
-            'minimax_overlap': self.session_settings.minimax_overlap,
             'minimax_resolution': self.session_settings.minimax_resolution,
-            'minimax_vae_tiling': self.session_settings.minimax_vae_tiling,
             'propainterx_resolution': self.session_settings.propainterx_resolution
         }
 
