@@ -1049,6 +1049,7 @@ class VideoMaMaManager(MattingManager):
         except Exception as e:
             pbar.close()
             progress_dialog.close()
+            self.propagated = False
             raise
 
         # Final cleanup
