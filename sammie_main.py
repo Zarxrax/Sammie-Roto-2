@@ -860,18 +860,15 @@ class ObjectRemovalTab(QWidget):
 
         if method == "MiniMax-Remover":
             instruction_content = """
-            • Object removal uses inpainting to fill in areas where objects have been removed.<br>
             • You first need to <b>run tracking in the Segmentation tab</b>, so a mask is on every frame.<br>
-            • MiniMax-Remover gives good quality, but VRAM use grows with the number of frames in the video. Keep clips to a few seconds.<br>
+            • MiniMax-Remover uses a video diffusion model to fill in the masked areas.<br>
             • MiniMax-Remover is licensed under <a href="https://spdx.org/licenses/CC-BY-NC-4.0">CC-BY-NC-4.0</a>.<br>
             """
 
         elif method == "ProPainterX":
             instruction_content = """
-            • Object removal uses inpainting to fill in areas where objects have been removed.<br>
             • You first need to <b>run tracking in the Segmentation tab</b>, so a mask is on every frame.<br>
-            • ProPainterX handles longer clips more efficiently than MiniMax-Remover, but quality is usually worse.<br>
-            • ProPainterX works best on objects that are in motion, and may produce artifacts on static objects.<br>
+            • ProPainterX attempts to patch masked regions based on surrounding frames. It works better on moving objects than on static ones.<br>
             • ProPainterX is free for non-commercial use, requires <a href="https://github.com/sczhou/ProPainter?tab=License-1-ov-file">permission for commercial use</a>.<br>
             """
 
@@ -896,7 +893,7 @@ class ObjectRemovalTab(QWidget):
         if index >= 0:
             self.method_combo.setCurrentIndex(index)
         
-        self.method_combo.setToolTip("MiniMax-Remover: Good quality but can only process a few seconds of video.<br>ProPainterX: Worse quality but handles longer clips more efficiently.")
+        self.method_combo.setToolTip("MiniMax-Remover: Good quality but slow.<br>ProPainterX: Works better on moving objects than static ones.")
         self.method_combo.currentTextChanged.connect(self._on_method_changed)
         
         method_layout.addWidget(self.method_combo)
