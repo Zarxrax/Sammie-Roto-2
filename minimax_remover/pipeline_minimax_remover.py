@@ -124,6 +124,12 @@ class Minimax_Remover_Pipeline(DiffusionPipeline):
     def interrupt(self):
         return self._interrupt
 
+    def _report_status(self, text):
+        """Show the current phase via status_callback, if the caller set one"""
+        callback = getattr(self, 'status_callback', None)
+        if callback is not None:
+            callback(text)
+
     @property
     def progress_dialog(self):
         """Get the current progress dialog for cancellation checks"""
@@ -177,7 +183,7 @@ class Minimax_Remover_Pipeline(DiffusionPipeline):
             )
 
         # PHASE 1: VAE ENCODING
-        print("Phase 1: VAE Encoding...")
+        self._report_status("Phase 1: VAE Encoding")
         if getattr(self, "_interrupt", False):
             raise RuntimeError("Inference cancelled by user")
         if self.progress_dialog is not None:
@@ -235,7 +241,7 @@ class Minimax_Remover_Pipeline(DiffusionPipeline):
         QApplication.processEvents()
 
         # PHASE 2: TRANSFORMER DENOISING
-        print("Phase 2: Transformer Denoising...")
+        self._report_status("Phase 2: Transformer Denoising")
         self._num_timesteps = len(timesteps)
 
         with self.progress_bar(total=num_inference_steps) as progress_bar:
@@ -251,6 +257,8 @@ class Minimax_Remover_Pipeline(DiffusionPipeline):
                     
                     # Update progress dialog with step information
                     self.progress_dialog.setLabelText(f"Phase 2: Transformer Denoising ({i}/{num_inference_steps})...")
+
+                self._report_status(f"Phase 2: Transformer Denoising ({i}/{num_inference_steps})")
 
                 QApplication.processEvents()
                 latent_model_input = latents.to(transformer_dtype)
@@ -279,7 +287,7 @@ class Minimax_Remover_Pipeline(DiffusionPipeline):
         QApplication.processEvents()
 
         # PHASE 3: VAE DECODING
-        print("Phase 3: VAE Decoding...")
+        self._report_status("Phase 3: VAE Decoding")
         if getattr(self, "_interrupt", False):
             raise RuntimeError("Inference cancelled by user")
         if self.progress_dialog is not None:

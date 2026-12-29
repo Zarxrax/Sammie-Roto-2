@@ -5,6 +5,7 @@ import numpy as np
 import torch
 import shutil
 import gc
+from tqdm import tqdm
 from PySide6.QtWidgets import QProgressDialog, QApplication
 from PySide6.QtCore import Qt
 from sammie import core
@@ -148,13 +149,13 @@ class RemovalManager(core.CallbackMixin):
             bbox, (frame_w, frame_h), (full_w, full_h), margin, multiple=multiple
         )
         if crop_rect is None:
-            print("Crop to object: region is too large to benefit, processing full frame")
+            tqdm.write("Crop to object: region is too large to benefit, processing full frame")
             return None, None
 
         crop_size = (crop_rect[2] - crop_rect[0] + 1, crop_rect[3] - crop_rect[1] + 1)
         process_size = core.fit_to_pixel_budget(crop_size, (full_w, full_h), multiple)
-        print(f"Crop to object: {crop_size[0]}x{crop_size[1]} region at ({crop_rect[0]}, {crop_rect[1]}) "
-              f"of {frame_w}x{frame_h}, processing at {process_size[0]}x{process_size[1]}")
+        tqdm.write(f"Crop to object: {crop_size[0]}x{crop_size[1]} region at ({crop_rect[0]}, {crop_rect[1]}) "
+                   f"of {frame_w}x{frame_h}, processing at {process_size[0]}x{process_size[1]}")
         return crop_rect, process_size
 
     def _resize_for_model(self, image, resize_fn, crop_rect, process_size, mask=False):
@@ -234,125 +235,147 @@ class RemovalManager(core.CallbackMixin):
         # Link progress dialog to pipeline
         self.pipe.progress_dialog = progress_dialog
 
+        # The overall bar replaces the pipeline's own denoising-step bar
+        self.pipe.set_progress_bar_config(disable=True)
+
         # Create output directory if it doesn't exist (don't clear existing frames)
         os.makedirs(core.removal_dir, exist_ok=True)
 
-        # Load and prepare data
-        print("Loading frames and masks...")
-        QApplication.processEvents()
-        try:
-            plan = self._plan_crop(points, start_frame, end_frame, self.resize_image_minimax, 16,
-                                   inpaint_grow, progress_dialog)
-            if plan is False:
-                progress_dialog.close()
-                return 0
-            crop_rect, process_size = plan
-        except Exception:
-            progress_dialog.close()
-            raise
+        # One bar for the whole run (after model load), so the elapsed time covers every stage
+        with tqdm(total=frames_to_process, desc="Object Removal Progress", unit="frame") as pbar:
+            self.pipe.status_callback = pbar.set_postfix_str
 
-        chunk_length = 81
-        overlap = 9
-        chunks = self._plan_minimax_chunks(frames_to_process, chunk_length, overlap)
-        extension = core.get_frame_extension()
-        device_type = device.type
-        filled = {}  # frame index -> finished frame at model resolution, used as context
-
-        def to_model_range(frame):
-            return frame.astype(np.float32) / 127.5 - 1.0
-
-        print(f"Running inference in {len(chunks)} chunk(s)...")
-
-        for chunk_number, (chunk_start, new_start, chunk_end) in enumerate(chunks):
-            if progress_dialog.wasCanceled():
-                print("User cancelled MiniMax processing.")
-                progress_dialog.close()
-                return 0
-
-            if len(chunks) > 1:
-                progress_dialog.setWindowTitle(
-                    f"Object Removal - chunk {chunk_number + 1} of {len(chunks)}")
-                print(f"Chunk {chunk_number + 1}/{len(chunks)}: frames "
-                      f"{start_frame + new_start} to {start_frame + chunk_end - 1}")
-
-            # Frames before new_start were filled by an earlier chunk. They go in as
-            # finished frames with nothing masked, so the model sees them as real background.
-            context_count = new_start - chunk_start
-            chunk_frames = [filled[i] for i in range(chunk_start, new_start)]
-            # Only this chunk's new frames are loaded, so RAM use doesn't grow with clip length
-            try:
-                loaded = self._load_all_frames_and_masks(
-                    points, self.resize_image_minimax, inpaint_grow,
-                    start_frame + new_start, start_frame + chunk_end - 1, progress_dialog,
-                    crop_rect=crop_rect, process_size=process_size)
-            except Exception:
-                progress_dialog.close()
-                raise
-            if loaded is None:
-                progress_dialog.close()
-                return 0
-            frames, masks = loaded
-            chunk_frames += [to_model_range(frame) for frame in frames]
-            chunk_masks = [np.zeros_like(masks[0])] * context_count + masks
-
-            # The model needs 4n+1 frames. Chunk lengths already are, so only a single pass is padded.
-            if len(chunks) == 1:
-                pad_frames = (4 - (len(chunk_frames) % 4)) % 4 + 1
-            else:
-                pad_frames = (1 - len(chunk_frames)) % 4
-            chunk_frames += [chunk_frames[-1]] * pad_frames
-            chunk_masks += [chunk_masks[-1]] * pad_frames
-
-            frames_tensor = masks_tensor = None
-            try:
-                frames_tensor = torch.from_numpy(np.stack(chunk_frames)).half().to(device)
-                masks_tensor = torch.from_numpy(np.stack(chunk_masks) > 127).half().to(device)[:, :, :, None]
-
-                QApplication.processEvents()
-                with torch.autocast(device_type=device_type, enabled=False), torch.no_grad():
-                    output = self.pipe(
-                        images=frames_tensor,
-                        masks=masks_tensor,
-                        num_frames=masks_tensor.shape[0],
-                        height=masks_tensor.shape[1],
-                        width=masks_tensor.shape[2],
-                        num_inference_steps=minimax_steps,
-                        generator=torch.Generator(device=device).manual_seed(42),
-                    ).frames[0]
-            except Exception as e:
-                progress_dialog.close()
-                if "cancelled" in str(e).lower():
-                    print("User cancelled MiniMax processing.")
-                    return 0
-                raise
-            finally:
-                del frames_tensor, masks_tensor
-
-            # Save only the new frames. Context frames were saved by an earlier chunk,
-            # and padding frames are dropped.
-            progress_dialog.setLabelText("Saving frames...")
+            # Load and prepare data
+            pbar.set_postfix_str("Preparing")
             QApplication.processEvents()
             try:
-                with core.BackgroundTasks() as saver:
-                    for index in range(new_start, chunk_end):
-                        result = output[index - chunk_start]
-                        saver.submit(self._save_removal_frame, np.uint8(result * 255),
-                                     start_frame + index, points, extension, crop_rect)
-
-                        # Keep real pixels outside the mask, so color shifts don't carry over
-                        if len(chunks) > 1:
-                            filled[index] = np.where(masks[index - new_start][:, :, None] > 127,
-                                                     result * 2.0 - 1.0,
-                                                     to_model_range(frames[index - new_start])).astype(np.float32)
+                plan = self._plan_crop(points, start_frame, end_frame, self.resize_image_minimax, 16,
+                                       inpaint_grow, progress_dialog)
+                if plan is False:
+                    progress_dialog.close()
+                    return 0
+                crop_rect, process_size = plan
             except Exception:
                 progress_dialog.close()
                 raise
 
-            # No later chunk reaches further back than one chunk length
-            for index in [i for i in filled if i < chunk_end - chunk_length]:
-                del filled[index]
-            del output, frames, masks, loaded, chunk_frames, chunk_masks
-            core.DeviceManager.clear_cache()
+            chunk_length = 81
+            overlap = 9
+            chunks = self._plan_minimax_chunks(frames_to_process, chunk_length, overlap)
+            extension = core.get_frame_extension()
+            device_type = device.type
+            filled = {}  # frame index -> finished frame at model resolution, used as context
+
+            def to_model_range(frame):
+                return frame.astype(np.float32) / 127.5 - 1.0
+
+            tqdm.write(f"Running inference in {len(chunks)} chunk(s)...")
+
+            for chunk_number, (chunk_start, new_start, chunk_end) in enumerate(chunks):
+                if progress_dialog.wasCanceled():
+                    tqdm.write("User cancelled MiniMax processing.")
+                    progress_dialog.close()
+                    return 0
+
+                if len(chunks) > 1:
+                    progress_dialog.setWindowTitle(
+                        f"Object Removal - chunk {chunk_number + 1} of {len(chunks)}")
+                    tqdm.write(f"Chunk {chunk_number + 1}/{len(chunks)}: frames "
+                          f"{start_frame + new_start} to {start_frame + chunk_end - 1}")
+
+                # Frames before new_start were filled by an earlier chunk. They go in as
+                # finished frames with nothing masked, so the model sees them as real background.
+                context_count = new_start - chunk_start
+                chunk_frames = [filled[i] for i in range(chunk_start, new_start)]
+                # Only this chunk's new frames are loaded, so RAM use doesn't grow with clip length
+                pbar.set_postfix_str("Loading frames and masks")
+                try:
+                    loaded = self._load_all_frames_and_masks(
+                        points, self.resize_image_minimax, inpaint_grow,
+                        start_frame + new_start, start_frame + chunk_end - 1, progress_dialog,
+                        crop_rect=crop_rect, process_size=process_size)
+                except Exception:
+                    progress_dialog.close()
+                    raise
+                if loaded is None:
+                    progress_dialog.close()
+                    return 0
+                frames, masks = loaded
+                chunk_frames += [to_model_range(frame) for frame in frames]
+                chunk_masks = [np.zeros_like(masks[0])] * context_count + masks
+
+                # The model needs 4n+1 frames. Chunk lengths already are, so only a single pass is padded.
+                if len(chunks) == 1:
+                    pad_frames = (4 - (len(chunk_frames) % 4)) % 4 + 1
+                else:
+                    pad_frames = (1 - len(chunk_frames)) % 4
+                chunk_frames += [chunk_frames[-1]] * pad_frames
+                chunk_masks += [chunk_masks[-1]] * pad_frames
+
+                frames_tensor = masks_tensor = None
+                try:
+                    frames_tensor = torch.from_numpy(np.stack(chunk_frames)).half().to(device)
+                    masks_tensor = torch.from_numpy(np.stack(chunk_masks) > 127).half().to(device)[:, :, :, None]
+
+                    QApplication.processEvents()
+                    with torch.autocast(device_type=device_type, enabled=False), torch.no_grad():
+                        output = self.pipe(
+                            images=frames_tensor,
+                            masks=masks_tensor,
+                            num_frames=masks_tensor.shape[0],
+                            height=masks_tensor.shape[1],
+                            width=masks_tensor.shape[2],
+                            num_inference_steps=minimax_steps,
+                            generator=torch.Generator(device=device).manual_seed(42),
+                        ).frames[0]
+                except Exception as e:
+                    progress_dialog.close()
+                    if "cancelled" in str(e).lower():
+                        tqdm.write("User cancelled MiniMax processing.")
+                        return 0
+                    raise
+                finally:
+                    del frames_tensor, masks_tensor
+
+                # Save only the new frames. Context frames were saved by an earlier chunk,
+                # and padding frames are dropped.
+                progress_dialog.setLabelText("Saving frames...")
+                pbar.set_postfix_str("Saving frames")
+                QApplication.processEvents()
+                try:
+                    with core.BackgroundTasks() as saver:
+                        for index in range(new_start, chunk_end):
+                            result = output[index - chunk_start]
+                            saver.submit(self._save_removal_frame, np.uint8(result * 255),
+                                         start_frame + index, points, extension, crop_rect)
+
+                            # Keep real pixels outside the mask, so color shifts don't carry over
+                            if len(chunks) > 1:
+                                filled[index] = np.where(masks[index - new_start][:, :, None] > 127,
+                                                         result * 2.0 - 1.0,
+                                                         to_model_range(frames[index - new_start])).astype(np.float32)
+                except Exception:
+                    progress_dialog.close()
+                    raise
+
+                # The with block above has finished writing these frames
+                pbar.update(chunk_end - new_start)
+
+                # Show the last finished frame. setValue() does nothing if the slider is
+                # already there (e.g. on a re-run), so redraw explicitly in that case.
+                if parent_window is not None:
+                    last_frame = start_frame + chunk_end - 1
+                    if parent_window.frame_slider.value() == last_frame:
+                        parent_window._update_current_frame_display()
+                    else:
+                        parent_window.frame_slider.setValue(last_frame)
+                    QApplication.processEvents()
+
+                # No later chunk reaches further back than one chunk length
+                for index in [i for i in filled if i < chunk_end - chunk_length]:
+                    del filled[index]
+                del output, frames, masks, loaded, chunk_frames, chunk_masks
+                core.DeviceManager.clear_cache()
 
         if frame_count == frames_to_process:  # only set propagated if the whole video was processed
             self.propagated = True
@@ -386,7 +409,7 @@ class RemovalManager(core.CallbackMixin):
         # Get all unique object IDs
         object_ids = sorted(list(set(p['object_id'] for p in points_list if 'object_id' in p)))
         if not object_ids:
-            print("No objects found — returning empty frame/mask arrays.")
+            tqdm.write("No objects found — returning empty frame/mask arrays.")
             return [], []
 
         frames = []
@@ -399,7 +422,7 @@ class RemovalManager(core.CallbackMixin):
                 progress_dialog.setValue(int(i / total * 100))
             QApplication.processEvents()
             if progress_dialog.wasCanceled():
-                print("User cancelled while loading frames.")
+                tqdm.write("User cancelled while loading frames.")
                 return None
 
             frame_path = os.path.join(core.frames_dir, f"{frame_number:05d}.{extension}")
@@ -428,7 +451,7 @@ class RemovalManager(core.CallbackMixin):
             frames.append(frame)
             masks.append(combined_mask)
 
-        print(f"Loaded {len(frames)} frames and masks into memory.")
+        tqdm.write(f"Loaded {len(frames)} frames and masks into memory.")
         return frames, masks
 
     def _save_removal_frame(self, frame, frame_number, points, extension, crop_rect=None):
@@ -557,7 +580,7 @@ class RemovalManager(core.CallbackMixin):
 
         gc.collect()
         core.DeviceManager.clear_cache()
-        print("Unloaded ProPainterX model")
+        tqdm.write("Unloaded ProPainterX model")
 
     def resize_image_propainterx(self, image, mask=False):
         """
@@ -621,71 +644,75 @@ class RemovalManager(core.CallbackMixin):
         # Create output directory if it doesn't exist (don't clear existing frames)
         os.makedirs(core.removal_dir, exist_ok=True)
 
-        print("Loading frames and masks...")
+        # One bar for the whole run (after model load), so the elapsed time covers every stage
+        with tqdm(total=frames_to_process, desc="Object Removal Progress", unit="frame") as pbar:
+            pbar.set_postfix_str("Loading frames and masks")
 
-        try:
-            plan = self._plan_crop(points, start_frame, end_frame, self.resize_image_propainterx, 8,
-                                   inpaint_grow, progress_dialog)
-            if plan is False:
+            try:
+                plan = self._plan_crop(points, start_frame, end_frame, self.resize_image_propainterx, 8,
+                                       inpaint_grow, progress_dialog)
+                if plan is False:
+                    progress_dialog.close()
+                    return 0
+                crop_rect, process_size = plan
+                loaded = self._load_all_frames_and_masks(points, self.resize_image_propainterx, inpaint_grow,
+                                                         start_frame, end_frame, progress_dialog,
+                                                         crop_rect=crop_rect, process_size=process_size)
+                if loaded is None:
+                    progress_dialog.close()
+                    return 0
+                frames, masks = loaded
+            except Exception:
                 progress_dialog.close()
-                return 0
-            crop_rect, process_size = plan
-            loaded = self._load_all_frames_and_masks(points, self.resize_image_propainterx, inpaint_grow,
-                                                     start_frame, end_frame, progress_dialog,
-                                                     crop_rect=crop_rect, process_size=process_size)
-            if loaded is None:
-                progress_dialog.close()
-                return 0
-            frames, masks = loaded
-        except Exception:
-            progress_dialog.close()
-            raise
+                raise
 
-        # Between loading and the first pipeline stage, show a busy state instead of a stale 100%
-        progress_dialog.setLabelText("Preparing ProPainterX...")
-        progress_dialog.setRange(0, 0)
-        QApplication.processEvents()
-
-        if not frames:
-            print("No frames to process.")
-            progress_dialog.close()
-            return 0
-
-        def on_progress(stage_idx, stage_count, label, done, total):
-            if progress_dialog.maximum() == 0:
-                progress_dialog.setRange(0, 100)
-            percent = int((done / total) * 100) if total else 100
-            progress_dialog.setLabelText(f"Stage {stage_idx + 1}/{stage_count}: {label} ({done}/{total})")
-            progress_dialog.setValue(percent)
+            # Between loading and the first pipeline stage, show a busy state instead of a stale 100%
+            progress_dialog.setLabelText("Preparing ProPainterX...")
+            progress_dialog.setRange(0, 0)
             QApplication.processEvents()
 
-        def should_cancel():
-            QApplication.processEvents()
-            return progress_dialog.wasCanceled()
+            if not frames:
+                tqdm.write("No frames to process.")
+                progress_dialog.close()
+                return 0
 
-        try:
-            with core.BackgroundTasks() as saver:
-                def on_frame_done(idx, frame):
-                    saver.submit(self._save_removal_frame, frame, start_frame + idx,
-                                 points, extension, crop_rect)
+            def on_progress(stage_idx, stage_count, label, done, total):
+                if progress_dialog.maximum() == 0:
+                    progress_dialog.setRange(0, 100)
+                percent = int((done / total) * 100) if total else 100
+                progress_dialog.setLabelText(f"Stage {stage_idx + 1}/{stage_count}: {label} ({done}/{total})")
+                progress_dialog.setValue(percent)
+                pbar.set_postfix_str(f"Stage {stage_idx + 1}/{stage_count}: {label} ({done}/{total})")
+                QApplication.processEvents()
 
-                self.propainterx_pipeline.run(
-                    frames, masks, on_progress=on_progress, on_frame_done=on_frame_done,
-                    should_cancel=should_cancel
-                )
-        except CancelledError:
-            print("User cancelled ProPainterX processing.")
-            self.propagated = False
-            progress_dialog.close()
-            self.unload_propainterx_model()
-            return 0
-        except Exception:  # not only RuntimeError: numpy raises MemoryError if the RAM is full
-            self.propagated = False
-            progress_dialog.close()
-            self.unload_propainterx_model()
-            raise
-        finally:
-            del frames, masks
+            def should_cancel():
+                QApplication.processEvents()
+                return progress_dialog.wasCanceled()
+
+            try:
+                with core.BackgroundTasks() as saver:
+                    def on_frame_done(idx, frame):
+                        saver.submit(self._save_removal_frame, frame, start_frame + idx,
+                                     points, extension, crop_rect)
+                        pbar.update()
+
+                    self.propainterx_pipeline.run(
+                        frames, masks, on_progress=on_progress, on_frame_done=on_frame_done,
+                        should_cancel=should_cancel
+                    )
+            except CancelledError:
+                tqdm.write("User cancelled ProPainterX processing.")
+                self.propagated = False
+                progress_dialog.close()
+                self.unload_propainterx_model()
+                return 0
+            except Exception:  # not only RuntimeError: numpy raises MemoryError if the RAM is full
+                self.propagated = False
+                progress_dialog.close()
+                self.unload_propainterx_model()
+                raise
+            finally:
+                del frames, masks
 
         if frame_count == frames_to_process:  # only set propagated if the whole video was processed
             self.propagated = True
