@@ -50,6 +50,7 @@ import threading
 import traceback
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 
 EXIT_CODES = {"complete": 0, "error": 1, "review": 3, "cancelled": 130}
 SAMPLED_FRAMES = 5   # frames searched in each clip
@@ -416,7 +417,7 @@ class Job:
             if frame_count:
                 info = core.VideoInfo
                 self.settings.update_video_info(info.width, info.height, info.fps, info.total_frames,
-                                                info.color_space, self.job["input"])
+                                                info.color_space, self.job["input"], info.pixel_aspect)
         total = core.VideoInfo.total_frames
         if not total:
             raise JobError("The input has no frames")
@@ -608,7 +609,8 @@ class Job:
             if "exr" in wanted:
                 channels = dict.fromkeys("RGB", image[:, :, 0])
                 channels.update({f"Object_{i}.Y": o[:, :, 0] for i, o in objects.items()})
-                self.write_exr(os.path.join(self.job["output_dir"], "exr", f"{name}.{frame:04d}.exr"), channels)
+                self.write_exr(os.path.join(self.job["output_dir"], "exr", f"{name}.{frame:04d}.exr"), channels,
+                               core.VideoInfo.pixel_aspect)
             finished.append(frame)
 
         with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
@@ -629,7 +631,7 @@ class Job:
             self.result["warnings"].append(f"{len(empty)} frame(s) have an empty matte, from frame {min(empty)}")
 
     @staticmethod
-    def write_exr(path, channels):
+    def write_exr(path, channels, pixel_aspect="1"):
         """Write 8-bit channels as 16-bit float, 0 to 1."""
         import Imath
         import numpy as np
@@ -638,6 +640,7 @@ class Job:
         header = OpenEXR.Header(width, height)
         header["channels"] = dict.fromkeys(channels, Imath.Channel(Imath.PixelType(Imath.PixelType.HALF)))
         header["compression"] = Imath.Compression(Imath.Compression.ZIPS_COMPRESSION)
+        header["pixelAspectRatio"] = float(Fraction(pixel_aspect))
         output = OpenEXR.OutputFile(path, header)
         try:
             output.writePixels({k: (v.astype(np.float32) / 255).astype(np.float16).tobytes()

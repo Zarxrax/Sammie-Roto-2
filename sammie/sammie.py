@@ -9,9 +9,10 @@ import threading
 import queue
 import multiprocessing
 import av
+from fractions import Fraction
 from tqdm import tqdm
 from PySide6.QtGui import QPixmap, QImage
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QEventLoop
 from PySide6.QtWidgets import QProgressDialog, QApplication, QMessageBox
 from sam2.build_sam import build_sam2_video_predictor
 from sammie import core, text_search
@@ -472,7 +473,10 @@ class SamManager(core.CallbackMixin):
                     except Exception as e:
                         print(f"Error updating display: {e}")
 
-                QApplication.processEvents()
+                # Without a dialog to block the window, a click handled here would start another
+                # step inside this one. Leave it in the queue until this step is finished.
+                QApplication.processEvents(QEventLoop.AllEvents if show_progress
+                                           else QEventLoop.ExcludeUserInputEvents)
                 if progress_dialog is not None and progress_dialog.wasCanceled():
                     cancelled = True
                     break
@@ -491,7 +495,8 @@ class SamManager(core.CallbackMixin):
         if last_frame_idx is not None:
             try:
                 parent_window.frame_slider.setValue(last_frame_idx)
-                QApplication.processEvents()
+                QApplication.processEvents(QEventLoop.AllEvents if show_progress
+                                           else QEventLoop.ExcludeUserInputEvents)
             except Exception as e:
                 print(f"Error updating display: {e}")
 
@@ -1254,6 +1259,7 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
     if src_cs == 2:  # unspecified
         src_cs = get_color_space(stream)
         print(f"The video does not specify its color space, using {'BT.709' if src_cs == 1 else 'BT.601'}")
+    pixel_aspect = Fraction(stream.sample_aspect_ratio or 1)  # None or 0 if unspecified
 
     frame_count = 0
     settings_mgr = get_settings_manager()
@@ -1293,6 +1299,8 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
                 frame_bgr = video_frame_to_bgr(frame, stream)
                 if frame_count == 0:
                     height, width = frame_bgr.shape[:2]
+                    if round(frame.rotation / 90) % 2:  # turned upright by video_frame_to_bgr
+                        pixel_aspect = 1 / pixel_aspect
 
                 frame_filename = os.path.join(staging_frames, f"{frame_count:05d}.{frame_format}")
                 save_q.put((frame_filename, frame_bgr))
@@ -1355,6 +1363,7 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
     core.VideoInfo.fps = fps
     core.VideoInfo.total_frames = frame_count
     core.VideoInfo.color_space = src_cs
+    core.VideoInfo.pixel_aspect = str(pixel_aspect)
     settings_mgr.set_session_setting("sequence_start_frame", 0)  # not an image sequence
     return frame_count
 
@@ -1618,6 +1627,7 @@ def _load_images(files_to_load, sequence_base_name, parent_window, staging_dir, 
     core.VideoInfo.height, core.VideoInfo.width = first_image.shape[:2]
     core.VideoInfo.fps = 24.0
     core.VideoInfo.color_space = 1  # don't keep the one of a previous video
+    core.VideoInfo.pixel_aspect = "1"
     core.VideoInfo.total_frames = len(files_to_load)
 
     # Remember the source numbering so sequence exports can start from the same frame number
@@ -1657,6 +1667,7 @@ def restore_video_info():
         core.VideoInfo.height = height
         core.VideoInfo.fps = 24
         core.VideoInfo.color_space = 1
+        core.VideoInfo.pixel_aspect = "1"
         extension = core.get_frame_extension()
         core.VideoInfo.total_frames = len([f for f in os.listdir(core.frames_dir) if f.endswith(f".{extension}")])
 
@@ -1667,6 +1678,7 @@ def restore_video_info():
             session_fps = settings_mgr.get_session_setting("video_fps", 0)
             session_frames = settings_mgr.get_session_setting("total_frames", 0)
             core.VideoInfo.color_space = settings_mgr.get_session_setting("color_space", 1)
+            core.VideoInfo.pixel_aspect = settings_mgr.get_session_setting("pixel_aspect", "1")
 
             if session_width > 0 and session_height > 0:
                 core.VideoInfo.width = session_width
