@@ -6,9 +6,8 @@ import torch
 import shutil
 import gc
 from tqdm import tqdm
-from PySide6.QtWidgets import QProgressDialog, QApplication
-from PySide6.QtCore import Qt
 from sammie import core
+from sammie.worker_thread import BackgroundJob, CancelledError
 from sammie.settings_manager import get_settings_manager
 from sammie.model_downloader import ensure_models
 
@@ -21,8 +20,59 @@ class RemovalManager(core.CallbackMixin):
         self.pipe = None
         self.propainterx_pipeline = None
         self.propagated = False  # whether removal has been completed
+        self._job = None  # the BackgroundJob while removal is running
 
-    def load_minimax_model(self, parent_window=None):
+    def ensure_removal_models(self, method, parent_window=None):
+        """
+        Download any missing model files. Shows a dialog, so call it on the GUI thread.
+        method is "minimax" or "propainterx".
+        """
+        if method == "propainterx":
+            return ensure_models(["propainter", "flow_completion", "memfof"], parent=parent_window)
+
+        return ensure_models(["minimax_transformer", "minimax_vae"], parent=parent_window)
+
+    def run_in_background(self, method, points, parent_window=None):
+        """
+        Run object removal on a worker thread, so the GUI stays responsive.
+
+        Args:
+            method: "minimax" or "propainterx"
+
+        Returns:
+            True if successful, False/0 if cancelled or failed
+        """
+        self.propagated = False
+        if not self.ensure_removal_models(method, parent_window):
+            return False
+
+        run = getattr(self, f"run_object_removal_{method}")
+        self._job = BackgroundJob(parent_window, title="Object Removal Progress",
+                                  label="Starting object removal...")
+        try:
+            success = self._job.run(lambda: run(points))
+        except CancelledError:
+            print("User cancelled object removal.")
+            return False
+        finally:
+            self._job = None
+
+        if success and method == "propainterx":
+            self._notify('removal_complete')  # callbacks run on the GUI thread
+        return success
+
+    @staticmethod
+    def _show_frame(window, frame_number):
+        """Show a finished frame in the viewer. GUI thread only."""
+        if window is None:
+            return
+        # setValue() does nothing if the slider is already there, so redraw explicitly
+        if window.frame_slider.value() == frame_number:
+            window._update_current_frame_display()
+        else:
+            window.frame_slider.setValue(frame_number)
+
+    def load_minimax_model(self):
         from diffusers.models import AutoencoderKLWan
         from diffusers.schedulers import UniPCMultistepScheduler
         from minimax_remover.pipeline_minimax_remover import Minimax_Remover_Pipeline
@@ -32,26 +82,6 @@ class RemovalManager(core.CallbackMixin):
         minimax_vae_tiling = True
         core.DeviceManager.clear_cache()
         device = core.DeviceManager.get_device()
-
-        # Move the models into minimax folder (for better organization) if they aren't already there
-        # This will be removed in a future version
-        try:
-            if os.path.exists("checkpoints/transformer"):
-                shutil.copytree("checkpoints/transformer","checkpoints/minimax/transformer",dirs_exist_ok=True)
-                shutil.rmtree("checkpoints/transformer")
-            if os.path.exists("checkpoints/vae"):
-                shutil.copytree("checkpoints/vae","checkpoints/minimax/vae",dirs_exist_ok=True)
-                shutil.rmtree("checkpoints/vae")
-            if os.path.exists("checkpoints/scheduler"):
-                shutil.copytree("checkpoints/scheduler","checkpoints/minimax/scheduler",dirs_exist_ok=True)
-                shutil.rmtree("checkpoints/scheduler")
-        except Exception as e:
-            print(f"Warning: Failed to move existing model files: {e}")
-
-
-        # download models if they don't exist
-        if not ensure_models(["minimax_transformer", "minimax_vae"], parent=parent_window):
-            return False
 
         # Load the minimax remover models
         model_path = "./checkpoints/minimax/"
@@ -125,7 +155,6 @@ class RemovalManager(core.CallbackMixin):
 
         def on_progress(done, total):
             progress_dialog.setLabelText(f"Finding region of interest... ({done}/{total})")
-            QApplication.processEvents()
             return not progress_dialog.wasCanceled()
 
         def too_large(box):
@@ -187,14 +216,13 @@ class RemovalManager(core.CallbackMixin):
             done = end
         return chunks
 
-    def run_object_removal_minimax(self, points, parent_window=None):
+    def run_object_removal_minimax(self, points):
         """
         Run MiniMax-Remover (inpainting) on all frames.
         Combines masks for all objects and loads all frames and masks into memory upfront.
 
         Args:
             points (list): List of point dictionaries containing object_id and frame information
-            parent_window: Parent window for progress dialog
 
         Returns:
             int: 1 if successful, 0 if cancelled/failed
@@ -213,17 +241,14 @@ class RemovalManager(core.CallbackMixin):
         minimax_steps = 6
         inpaint_grow = settings_mgr.get_session_setting("inpaint_grow", 0)
 
-        # Create progress dialog
-        progress_dialog = QProgressDialog("Loading MiniMax-Remover model...", "Cancel", 0, 0, parent_window)
-        progress_dialog.setWindowTitle("Object Removal Progress")
-        progress_dialog.setWindowModality(Qt.ApplicationModal)
-        progress_dialog.show()
+        # Runs on a worker thread: the job forwards progress to the dialog on the GUI thread
+        progress_dialog = self._job
+        progress_dialog.setLabelText("Loading MiniMax-Remover model...")
         print(f"Loading MiniMax-Remover model to {device}...")
-        QApplication.processEvents()
 
         # Load model (close the application-modal dialog if loading raises)
         try:
-            self.load_minimax_model(parent_window=parent_window)
+            self.load_minimax_model()
         except Exception:
             progress_dialog.close()
             raise
@@ -247,7 +272,6 @@ class RemovalManager(core.CallbackMixin):
 
             # Load and prepare data
             pbar.set_postfix_str("Preparing")
-            QApplication.processEvents()
             try:
                 plan = self._plan_crop(points, start_frame, end_frame, self.resize_image_minimax, 16,
                                        inpaint_grow, progress_dialog)
@@ -314,7 +338,6 @@ class RemovalManager(core.CallbackMixin):
                     frames_tensor = torch.from_numpy(np.stack(chunk_frames)).half().to(device)
                     masks_tensor = torch.from_numpy(np.stack(chunk_masks) > 127).half().to(device)[:, :, :, None]
 
-                    QApplication.processEvents()
                     with torch.autocast(device_type=device_type, enabled=False), torch.no_grad():
                         output = self.pipe(
                             images=frames_tensor,
@@ -338,7 +361,6 @@ class RemovalManager(core.CallbackMixin):
                 # and padding frames are dropped.
                 progress_dialog.setLabelText("Saving frames...")
                 pbar.set_postfix_str("Saving frames")
-                QApplication.processEvents()
                 try:
                     with core.BackgroundTasks() as saver:
                         for index in range(new_start, chunk_end):
@@ -358,15 +380,8 @@ class RemovalManager(core.CallbackMixin):
                 # The with block above has finished writing these frames
                 pbar.update(chunk_end - new_start)
 
-                # Show the last finished frame. setValue() does nothing if the slider is
-                # already there (e.g. on a re-run), so redraw explicitly in that case.
-                if parent_window is not None:
-                    last_frame = start_frame + chunk_end - 1
-                    if parent_window.frame_slider.value() == last_frame:
-                        parent_window._update_current_frame_display()
-                    else:
-                        parent_window.frame_slider.setValue(last_frame)
-                    QApplication.processEvents()
+                progress_dialog.call_on_gui(self._show_frame, progress_dialog.parent_window,
+                                            start_frame + chunk_end - 1)
 
                 # No later chunk reaches further back than one chunk length
                 for index in [i for i in filled if i < chunk_end - chunk_length]:
@@ -417,7 +432,6 @@ class RemovalManager(core.CallbackMixin):
             progress_dialog.setLabelText(f"Loading frames and masks... ({i}/{total})")
             if progress_dialog.maximum() > 0:
                 progress_dialog.setValue(int(i / total * 100))
-            QApplication.processEvents()
             if progress_dialog.wasCanceled():
                 tqdm.write("User cancelled while loading frames.")
                 return None
@@ -541,7 +555,7 @@ class RemovalManager(core.CallbackMixin):
         max_size = settings_mgr.get_session_setting("minimax_resolution", 480)
         return core.resize_to_limit(image, max_size, multiple=16, mask=mask)
 
-    def load_propainterx_model(self, parent_window=None):
+    def load_propainterx_model(self):
         from propainterx.propainterx_pipeline import ProPainterXPipeline
 
         device = core.DeviceManager.get_device()
@@ -551,10 +565,6 @@ class RemovalManager(core.CallbackMixin):
         propainter_ckpt = os.path.join(model_dir, "ProPainter.pth")
         flowcomp_ckpt = os.path.join(model_dir, "recurrent_flow_completion.pth")
         memfof_model_dir = os.path.join(model_dir, "memfof")
-
-        # download models if they don't exist
-        if not ensure_models(["propainter", "flow_completion", "memfof"], parent=parent_window):
-            return False
 
         self.propainterx_pipeline = ProPainterXPipeline(
             device=device,
@@ -591,14 +601,13 @@ class RemovalManager(core.CallbackMixin):
         max_size = settings_mgr.get_session_setting("propainterx_resolution", 720)
         return core.resize_to_limit(image, max_size, multiple=8, mask=mask)
 
-    def run_object_removal_propainterx(self, points, parent_window=None):
+    def run_object_removal_propainterx(self, points):
         """
         Run ProPainterX (inpainting) on all frames.
         Combines masks for all objects and loads all frames and masks into memory upfront.
 
         Args:
             points (list): List of point dictionaries containing object_id and frame information
-            parent_window: Parent window for progress dialog
 
         Returns:
             int: 1 if successful, 0 if cancelled/failed
@@ -619,17 +628,11 @@ class RemovalManager(core.CallbackMixin):
 
         extension = core.get_frame_extension()
 
-        progress_dialog = QProgressDialog("Loading ProPainterX model...", "Cancel", 0, 0, parent_window)
-        progress_dialog.setWindowTitle("Object Removal Progress")
-        progress_dialog.setWindowModality(Qt.ApplicationModal)
-        progress_dialog.setAutoClose(False)
-        progress_dialog.setAutoReset(False)
-        progress_dialog.setMinimumDuration(0)
-        progress_dialog.show()
-        QApplication.processEvents()
+        progress_dialog = self._job
+        progress_dialog.setLabelText("Loading ProPainterX model...")
 
         try:
-            if self.load_propainterx_model(parent_window=parent_window) is False:
+            if self.load_propainterx_model() is False:
                 progress_dialog.close()
                 return 0
         except Exception:
@@ -666,7 +669,6 @@ class RemovalManager(core.CallbackMixin):
             # Between loading and the first pipeline stage, show a busy state instead of a stale 100%
             progress_dialog.setLabelText("Preparing ProPainterX...")
             progress_dialog.setRange(0, 0)
-            QApplication.processEvents()
 
             if not frames:
                 tqdm.write("No frames to process.")
@@ -680,11 +682,8 @@ class RemovalManager(core.CallbackMixin):
                 progress_dialog.setLabelText(f"Stage {stage_idx + 1}/{stage_count}: {label} ({done}/{total})")
                 progress_dialog.setValue(percent)
                 pbar.set_postfix_str(f"Stage {stage_idx + 1}/{stage_count}: {label} ({done}/{total})")
-                QApplication.processEvents()
 
-            def should_cancel():
-                QApplication.processEvents()
-                return progress_dialog.wasCanceled()
+            should_cancel = progress_dialog.wasCanceled
 
             try:
                 with core.BackgroundTasks() as saver:
@@ -701,12 +700,10 @@ class RemovalManager(core.CallbackMixin):
                 tqdm.write("User cancelled ProPainterX processing.")
                 self.propagated = False
                 progress_dialog.close()
-                self.unload_propainterx_model()
                 return 0
             except Exception:  # not only RuntimeError: numpy raises MemoryError if the RAM is full
                 self.propagated = False
                 progress_dialog.close()
-                self.unload_propainterx_model()
                 raise
             finally:
                 del frames, masks
@@ -717,7 +714,6 @@ class RemovalManager(core.CallbackMixin):
             self.propagated = False
         print("Processing complete!")
         progress_dialog.close()
-        self._notify('removal_complete')
         return 1
 
     def clear_removal(self):

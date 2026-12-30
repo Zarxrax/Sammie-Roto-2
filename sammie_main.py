@@ -2498,7 +2498,7 @@ class MainWindow(QMainWindow):
                 # offload sam model
                 self.sam_manager.offload_model_to_cpu()
                 QApplication.processEvents()
-                self.removal_manager.run_object_removal_minimax(self.point_manager.points, parent_window=self)
+                self.removal_manager.run_in_background("minimax", self.point_manager.points, parent_window=self)
             except OSError as e:
                 report_io_error(e, self)
             except Exception as e:
@@ -2518,7 +2518,7 @@ class MainWindow(QMainWindow):
                 # offload sam model
                 self.sam_manager.offload_model_to_cpu()
                 QApplication.processEvents()
-                self.removal_manager.run_object_removal_propainterx(self.point_manager.points, parent_window=self)
+                self.removal_manager.run_in_background("propainterx", self.point_manager.points, parent_window=self)
             except OSError as e:
                 report_io_error(e, self)
             except Exception as e:

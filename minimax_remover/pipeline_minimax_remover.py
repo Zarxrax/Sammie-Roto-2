@@ -6,7 +6,6 @@ from diffusers.utils.torch_utils import randn_tensor
 from diffusers.video_processor import VideoProcessor
 from diffusers.pipelines.pipeline_utils import DiffusionPipeline
 from diffusers.pipelines.wan.pipeline_output import WanPipelineOutput
-from PySide6.QtWidgets import QApplication
 from minimax_remover.transformer_minimax_remover import Transformer3DModel
 
 def clear_device_cache(device):
@@ -188,20 +187,15 @@ class Minimax_Remover_Pipeline(DiffusionPipeline):
             raise RuntimeError("Inference cancelled by user")
         if self.progress_dialog is not None:
             self.progress_dialog.setLabelText("Phase 1: VAE Encoding...")
-            QApplication.processEvents()
             if self.progress_dialog.wasCanceled():
                 print("Inference cancelled during VAE encoding")
                 raise RuntimeError("Inference cancelled by user")
             
-        QApplication.processEvents()
         self.load_vae_to_gpu(device)
-        QApplication.processEvents()
 
         # Encode to get the ACTUAL latent shape
         masked_latents = self.vae.encode(masked_images.half()).latent_dist.mode()
-        QApplication.processEvents()
         masks_latents = self.vae.encode(2*masks.half()-1.0).latent_dist.mode()
-        QApplication.processEvents()
         
         # Get actual latent dimensions from encoding
         actual_latent_frames = masked_latents.shape[2]
@@ -212,7 +206,6 @@ class Minimax_Remover_Pipeline(DiffusionPipeline):
 
         masked_latents = (masked_latents - latents_mean) * latents_std
         masks_latents = (masks_latents - latents_mean) * latents_std
-        QApplication.processEvents()
         
         # Create noise latents with the CORRECT shape from actual encoding
         latents = self.prepare_latents(
@@ -227,18 +220,14 @@ class Minimax_Remover_Pipeline(DiffusionPipeline):
             None,
         )
         #print(f"Prepared latents shape: {latents.shape}")
-        QApplication.processEvents()
 
         # Free memory from encoding
         del masked_images, images, masks
-        QApplication.processEvents()
         clear_device_cache(device)
 
         # Offload VAE, load Transformer
         self.offload_vae_to_cpu(device)
-        QApplication.processEvents()
         self.load_transformer_to_gpu(device)
-        QApplication.processEvents()
 
         # PHASE 2: TRANSFORMER DENOISING
         self._report_status("Phase 2: Transformer Denoising")
@@ -250,7 +239,6 @@ class Minimax_Remover_Pipeline(DiffusionPipeline):
                 if getattr(self, "_interrupt", False):
                     raise RuntimeError("Inference cancelled by user")
                 if self.progress_dialog is not None:
-                    QApplication.processEvents()
                     if self.progress_dialog.wasCanceled():
                         print(f"Inference cancelled at step {i+1}/{num_inference_steps}")
                         raise RuntimeError("Inference cancelled by user")
@@ -260,7 +248,6 @@ class Minimax_Remover_Pipeline(DiffusionPipeline):
 
                 self._report_status(f"Phase 2: Transformer Denoising ({i}/{num_inference_steps})")
 
-                QApplication.processEvents()
                 latent_model_input = latents.to(transformer_dtype)
                 latent_model_input = torch.cat([latent_model_input, masked_latents, masks_latents], dim=1)
                 timestep = t.expand(latents.shape[0])
@@ -273,18 +260,14 @@ class Minimax_Remover_Pipeline(DiffusionPipeline):
                 latents = self.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
 
                 progress_bar.update()
-                QApplication.processEvents()
 
         # Free transformer-related tensors
         del masked_latents, masks_latents, noise_pred, latent_model_input
-        QApplication.processEvents()
         clear_device_cache(device)
         
         # Offload Transformer, load VAE
         self.offload_transformer_to_cpu(device)
-        QApplication.processEvents()
         self.load_vae_to_gpu(device)
-        QApplication.processEvents()
 
         # PHASE 3: VAE DECODING
         self._report_status("Phase 3: VAE Decoding")
@@ -292,26 +275,19 @@ class Minimax_Remover_Pipeline(DiffusionPipeline):
             raise RuntimeError("Inference cancelled by user")
         if self.progress_dialog is not None:
             self.progress_dialog.setLabelText("Phase 3: VAE Decoding...")
-            QApplication.processEvents()
             if self.progress_dialog.wasCanceled():
                 print("Inference cancelled during VAE decoding")
                 raise RuntimeError("Inference cancelled by user")
-        QApplication.processEvents()
 
         # Move latents_mean and latents_std to the same device as latents for decoding
         latents_mean = latents_mean.to(latents.device)
-        QApplication.processEvents()
         latents_std = latents_std.to(latents.device)
-        QApplication.processEvents()
         
         latents = latents.half() / latents_std + latents_mean
-        QApplication.processEvents()
 
         video = self.vae.decode(latents, return_dict=False)[0]
-        QApplication.processEvents()
 
         video = self.video_processor.postprocess_video(video, output_type=output_type)
-        QApplication.processEvents()
 
         clear_device_cache(device)
 
