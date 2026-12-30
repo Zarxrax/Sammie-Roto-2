@@ -2442,8 +2442,11 @@ class MainWindow(QMainWindow):
             self.sam_manager.offload_model_to_cpu()
             QApplication.processEvents()
             try:
-                if self.matany_manager.BACKEND != matting_model: # if the existing matting manager backend is wrong, create a new one
-                    self.matany_manager = matting.create_matting_manager()
+                # The selected model may need another manager. The existing mattes stay valid
+                # until matting starts, e.g. if the model's download is cancelled.
+                propagated = self.matany_manager.propagated
+                self.matany_manager = matting.create_matting_manager()
+                self.matany_manager.propagated = propagated
                 if not self.matany_manager.load_matting_model(parent_window=self): # load matting model
                     print(f"Failed to load { matting_model} model")
                     show_message_dialog(self, title="Error", message=f"The {matting_model} model could not be loaded. See the console for details.", type="warning")
@@ -3076,6 +3079,20 @@ class MainWindow(QMainWindow):
                 show_message_dialog(self, title="Could Not Load Points", type="warning",
                                     message=f"{os.path.basename(file_name)} is not a valid points file.")
                 return
+
+            # Points outside the video can't be tracked, e.g. if they were saved for another one
+            video = core.VideoInfo
+            valid_points = [p for p in points if p['object_id'] >= 0 and 0 <= p['frame'] < video.total_frames
+                            and 0 <= p['x'] < video.width and 0 <= p['y'] < video.height]
+            skipped = len(points) - len(valid_points)
+            if skipped:
+                message = (f"{skipped} of {len(points)} points are outside this video "
+                           f"({video.total_frames} frames, {video.width}x{video.height}). ")
+                message += "They were skipped." if valid_points else "The current points were kept."
+                show_message_dialog(self, title="Load Points", type="warning", message=message)
+                if not valid_points:
+                    return
+            points = valid_points
 
             self.point_manager.points = points
             self.settings_mgr.save_points(points)

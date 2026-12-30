@@ -11,7 +11,7 @@
 
 Sammie-Roto 2 is an easy-to-use, cross-platform desktop application for AI assisted masking of video clips. It has 3 primary functions:
 - Video Segmentation using [SAM2](https://github.com/facebookresearch/sam2)
-- Video Matting using [MatAnyone](https://github.com/pq-yang/MatAnyone), [MatAnyone 2](https://github.com/pq-yang/MatAnyone2), and [VideoMaMa](https://github.com/cvlab-kaist/VideoMaMa)
+- Video Matting using [MatAnyone](https://github.com/pq-yang/MatAnyone), [MatAnyone 2](https://github.com/pq-yang/MatAnyone2), [MatAnyone-E](https://github.com/Shuyun-Wang/MatAnyone-E), and [VideoMaMa](https://github.com/cvlab-kaist/VideoMaMa)
 - Video Object Removal using [MiniMax-Remover](https://github.com/zibojia/MiniMax-Remover) and [ProPainterX](https://github.com/Zarxrax/ProPainterX)
 
 Sammie-Roto 2 is free and open source, but runs models produced by several external projects and organizations. Some models may have restrictions on commercial usage. Please check with the relevant model provider if you have questions regarding licensing.
@@ -68,7 +68,7 @@ If you want to remove the application, simply delete the Sammie-Roto folder. Sho
 ### Acknowledgements
 * [SAM 2](https://github.com/facebookresearch/sam2)
 * [EfficientTAM](https://github.com/yformer/EfficientTAM)
-* [MatAnyone](https://github.com/pq-yang/MatAnyone) & [MatAnyone2](https://github.com/pq-yang/MatAnyone2)
+* [MatAnyone](https://github.com/pq-yang/MatAnyone), [MatAnyone2](https://github.com/pq-yang/MatAnyone2) & [MatAnyone-E](https://github.com/Shuyun-Wang/MatAnyone-E)
 * [Wan2GP](https://github.com/deepbeepmeep/Wan2GP) (for optimized MatAnyone code)
 * [VideoMaMa](https://github.com/cvlab-kaist/VideoMaMa)
 * [MiniMax-Remover](https://github.com/zibojia/MiniMax-Remover)
