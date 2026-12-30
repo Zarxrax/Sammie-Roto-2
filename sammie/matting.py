@@ -264,9 +264,7 @@ class MatAnyManager(MattingManager):
 
     def _read_frame(self, frame_path):
         """Frame as RGB uint8, resized for the model."""
-        img = cv2.imread(frame_path)
-        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        return self._resize_image(img)
+        return self._resize_image(core.read_frame(frame_path))
 
     _to_unit_lut = {}
 
@@ -1110,8 +1108,7 @@ class VideoMaMaManager(MattingManager):
                 return [], [], False
  
             # Load and convert frame to RGB, then proportionally downscale via matany_res
-            frame = cv2.imread(frame_path)
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            frame = core.read_frame(frame_path)
             if crop_rect is not None:
                 frame = core.crop_and_resize(frame, crop_rect, process_size)
             else:

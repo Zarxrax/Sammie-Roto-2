@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt
 from sammie import sammie
+from sammie.export_workers import get_sequence_offset
 from sammie.gui_widgets import show_message_dialog
 
 
@@ -102,7 +103,8 @@ class ImageExportDialog(QDialog):
                 input_name = os.path.splitext(os.path.basename(input_file))[0]
         
         # Build filename components
-        frame_num = self.frame_number
+        # Keep the numbering of an imported sequence, as the video export does
+        frame_num = self.frame_number + get_sequence_offset(getattr(self.parent_window, 'settings_mgr', None))
         output_type = self.output_type_combo.currentText().lower()
         
         # Add object info if specific object selected

@@ -384,15 +384,23 @@ def get_frame_extension():
     return frame_format
 
 
+def read_frame(path):
+    """Read a frame file as RGB. Raises OSError if it is missing or damaged."""
+    image = cv2.imread(path)
+    if image is None:
+        raise OSError(f"Could not read frame {path}. The file is missing or damaged. "
+                      "Load the video again to restore it.")
+    return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+
 def load_base_frame(frame_number):
-    """Load the base frame image from disk"""
+    """Load the base frame image from disk. Returns None if it can't be read."""
     extension = get_frame_extension()
     frame_filename = os.path.join(frames_dir, f"{frame_number:05d}.{extension}")
-    if os.path.exists(frame_filename):
-        image = cv2.imread(frame_filename)
-        return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    else:
-        print(f"{frame_filename} not found")
+    try:
+        return read_frame(frame_filename)
+    except OSError as e:
+        print(e)
         return None
 
 

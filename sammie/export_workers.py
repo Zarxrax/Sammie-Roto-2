@@ -121,7 +121,8 @@ class BaseExportWorker(QThread):
         if not self.points:
             return ExportError("Nothing to export: there are no objects. "
                                "Add points on the Segmentation tab first.")
-        return ExportError(f"Export stopped: there is no {self.settings.output_type} image for frame {frame_num}.")
+        return ExportError(f"Export stopped: there is no {self.settings.output_type} image for frame {frame_num}. "
+                           "See the console for details.")
 
     @staticmethod
     def _sanitize_name(name: str) -> str:
@@ -213,6 +214,7 @@ class VideoExportWorker(BaseExportWorker):
         has_alpha = 'Alpha' in self.settings.output_type
         
         # Create output container
+        os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)  # the filename can contain subfolders
         # Without write_colr, MOV and MP4 files get no color tags if any of them is unspecified
         is_mov = output_path.lower().endswith(('.mov', '.mp4'))
         container = av.open(output_path, mode='w', options={'movflags': 'write_colr'} if is_mov else {})
@@ -379,6 +381,7 @@ class SequenceExportWorker(BaseExportWorker):
             self.finished.emit(False, "No objects found to export")
             return
         try:
+            os.makedirs(self.settings.output_dir, exist_ok=True)  # the filename can contain subfolders
             if self.format.format_id == 'exr':
                 self._export_exr_sequence()
             elif self.format.format_id == 'png':
@@ -483,23 +486,25 @@ class SequenceExportWorker(BaseExportWorker):
                         return_numpy=True, object_id_filter=None
                     )
                     
-                    if original_array is not None:
-                        if original_array.dtype == np.uint8:
-                            original_array = original_array.astype(np.float32) / 255.0
-                        elif original_array.dtype != np.float32:
-                            original_array = original_array.astype(np.float32)
-                        
-                        # Convert sRGB-encoded values to linear for exr
-                        original_array = np.clip(original_array, 0.0, 1.0)
-                        original_array = np.where(original_array <= 0.04045, original_array / 12.92, ((original_array + 0.055) / 1.055) ** 2.4).astype(np.float32)
-                        
-                        # Split RGB channels
-                        if len(original_array.shape) == 3 and original_array.shape[2] >= 3:
-                            exr_data['R'] = original_array[:, :, 0]
-                            exr_data['G'] = original_array[:, :, 1]
-                            exr_data['B'] = original_array[:, :, 2]
-                        else:
-                            exr_data['Y'] = original_array
+                    if original_array is None:
+                        raise ExportError(f"Export stopped: the original image of frame {frame_num} "
+                                          "can't be read. See the console for details.")
+                    if original_array.dtype == np.uint8:
+                        original_array = original_array.astype(np.float32) / 255.0
+                    elif original_array.dtype != np.float32:
+                        original_array = original_array.astype(np.float32)
+                    
+                    # Convert sRGB-encoded values to linear for exr
+                    original_array = np.clip(original_array, 0.0, 1.0)
+                    original_array = np.where(original_array <= 0.04045, original_array / 12.92, ((original_array + 0.055) / 1.055) ** 2.4).astype(np.float32)
+                    
+                    # Split RGB channels
+                    if len(original_array.shape) == 3 and original_array.shape[2] >= 3:
+                        exr_data['R'] = original_array[:, :, 0]
+                        exr_data['G'] = original_array[:, :, 1]
+                        exr_data['B'] = original_array[:, :, 2]
+                    else:
+                        exr_data['Y'] = original_array
                 
                 # Write EXR file
                 self._write_exr_file(frame_path, exr_data)

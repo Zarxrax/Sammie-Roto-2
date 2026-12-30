@@ -642,6 +642,9 @@ def load_removal_frame(frame_number):
     frame_filename = os.path.join(core.removal_dir, f"{frame_number:05d}.{core.get_frame_extension()}")
     if os.path.exists(frame_filename):
         image = cv2.imread(frame_filename)
+        if image is None:
+            print(f"Could not read {frame_filename}. The file is damaged. Run object removal again.")
+            return None
         return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
     else:
         return core.load_base_frame(frame_number)

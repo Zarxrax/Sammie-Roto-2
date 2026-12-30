@@ -509,7 +509,8 @@ class ExportDialog(QDialog):
         
         # Create appropriate worker
         if self.current_format.is_sequence:
-            base_filename = os.path.basename(output_paths[0])
+            # The filename template can contain subfolders
+            settings.output_dir, base_filename = os.path.split(output_paths[0])
             self.export_worker = SequenceExportWorker(
                 settings, points, total_frames, base_filename, self.parent_window
             )
@@ -704,10 +705,10 @@ class ExportDialog(QDialog):
         settings_mgr = getattr(self.parent_window, 'settings_mgr', None)
         offset = get_sequence_offset(settings_mgr)
         ext = self.current_format.file_extension.rsplit('.', 1)[-1]
-        base_filename = os.path.basename(base_path)
+        output_dir, base_filename = os.path.split(base_path)
         for frame_num in range(start_frame, end_frame + 1):
             frame_name = sequence_frame_filename(base_filename, frame_num, ext, total_frames, offset)
-            if os.path.exists(os.path.join(settings.output_dir, frame_name)):
+            if os.path.exists(os.path.join(output_dir, frame_name)):
                 existing_files.append(frame_name)
         
         return existing_files

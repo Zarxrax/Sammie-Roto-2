@@ -439,8 +439,7 @@ class RemovalManager(core.CallbackMixin):
             frame_path = os.path.join(core.frames_dir, f"{frame_number:05d}.{extension}")
 
             # Load frame
-            frame = cv2.imread(frame_path)
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            frame = core.read_frame(frame_path)
 
             # Combine postprocessed masks for all objects on this frame (falls back to an
             # all-black mask, matching the frame's shape, if none are found)
