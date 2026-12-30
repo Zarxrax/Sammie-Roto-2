@@ -7,6 +7,16 @@
 [![GitHub Code License](https://img.shields.io/github/license/Zarxrax/Sammie-Roto-2)](LICENSE)
 [![Discord](https://img.shields.io/discord/1437589475369811970?label=Discord&color=blue)](https://discord.gg/jb5qrFyGFF)
 
+> **This is a fork of [Sammie-Roto-2](https://github.com/Zarxrax/Sammie-Roto-2) by Zarxrax.** The `feat/text-search` branch adds:
+> - [Find objects by text](#find-objects-by-text-optional), such as "person, red car".
+> - [Run without the interface](#run-without-the-interface-optional), for scripts and other programs.
+> - [A render queue menu](#render-queue-optional), which sends projects to [RotoRenderQueue](https://github.com/c4p0/RotoRenderQueue).
+>
+> The downloads linked below are the original releases, without these additions. To get them, clone this branch and run its installer:
+> `git clone -b feat/text-search https://github.com/c4p0/Sammie-Roto-2.git`
+>
+> To update, use `git pull` and then **Reinstall/Repair** in the installer, without downloading the program files. The updates of the installer and the application replace this branch with `main`, which does not have these additions.
+
 **Please add a Github Star if you find it useful!**
 
 Sammie-Roto 2 is an easy-to-use, cross-platform desktop application for AI assisted masking of video clips. It has 3 primary functions:
