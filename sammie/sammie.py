@@ -1251,6 +1251,11 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
                     height, width = frame_rgb.shape[:2]
                     if quarter_turns % 2:
                         pixel_aspect = 1 / pixel_aspect
+                elif frame_rgb.shape[:2] != (height, width):
+                    # The models and the exporters assume a fixed frame size, as for image sequences
+                    raise ValueError(f"The video changes its frame size from {width}x{height} to "
+                                     f"{frame_rgb.shape[1]}x{frame_rgb.shape[0]} at frame {frame_count}. "
+                                     "Convert it to a single size first.")
 
                 # cv2.imwrite expects BGR
                 frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
