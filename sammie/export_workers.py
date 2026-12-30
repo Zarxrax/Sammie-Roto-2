@@ -3,14 +3,11 @@
 Export worker threads for different export modes.
 """
 import os
-import shutil
-import tempfile
 import cv2
 import av
 import numpy as np
 import OpenEXR
 import Imath
-from contextlib import contextmanager
 from fractions import Fraction
 from PySide6.QtCore import QThread, Signal
 from sammie import sammie
@@ -93,29 +90,6 @@ class BaseExportWorker(QThread):
     def cancel(self):
         self.should_cancel = True
     
-    @contextmanager
-    def _staged_files(self, output_paths: list):
-        """Write the export to a temporary folder next to the output, and only move it into
-        place once it is complete. If it fails or is cancelled, files that would have been
-        replaced are still there. Yields the paths to write to, in the order of output_paths."""
-        for path in output_paths:
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            if os.path.exists(path):
-                # Fail now, and not after the whole export, if the file can't be replaced
-                with open(path, "r+b"):
-                    pass
-        staging_dir = tempfile.mkdtemp(prefix=".sammie-export-", dir=os.path.dirname(output_paths[0]) or ".")
-        try:
-            staged_paths = [os.path.join(staging_dir, f"{i}_{os.path.basename(path)}")
-                            for i, path in enumerate(output_paths)]
-            yield staged_paths
-            if self.should_cancel:
-                raise InterruptedError("Export was cancelled by user")
-            for staged_path, path in zip(staged_paths, output_paths):
-                os.replace(staged_path, path)
-        finally:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-
     def _has_nothing_to_export(self) -> bool:
         """True if there would be no image to write: a matte needs at least one object"""
         return self.settings.output_type.endswith('-Matte') and not self.points
@@ -179,8 +153,10 @@ class VideoExportWorker(BaseExportWorker):
             if len(self.output_paths) > 1:
                 self._export_multiple()
             else:
-                with self._staged_files(self.output_paths) as staged_paths:
-                    self._export_single(staged_paths[0], self.object_ids[0])
+                self._export_single(self.output_paths[0], self.object_ids[0])
+                if self.should_cancel:
+                    self._cleanup_files([self.output_paths[0]])
+                    raise InterruptedError("Export was cancelled by user")
                 frame_range_msg = f" (frames {self.start_frame}-{self.end_frame})" if self.settings.use_inout else ""
                 self.finished.emit(True, f"Video exported successfully{frame_range_msg} to {self.output_paths[0]}")
         except InterruptedError as e:
@@ -197,22 +173,40 @@ class VideoExportWorker(BaseExportWorker):
         """Export multiple videos for different objects"""
         total_progress_steps = len(self.output_paths) * self.export_frame_count
         current_step = 0
+        exported_files = []
         
-        with self._staged_files(self.output_paths) as staged_paths:
-            for i, (staged_path, object_id) in enumerate(zip(staged_paths, self.object_ids)):
-                object_label = "combined matte" if object_id == COMBINED_OBJECT_ID else f"object {object_id}"
-                self.status_updated.emit(f"Exporting {object_label} ({i+1}/{len(self.output_paths)})...")
-                self._export_single(staged_path, object_id, current_step, total_progress_steps)
+        for i, (output_path, object_id) in enumerate(zip(self.output_paths, self.object_ids)):
+            if self.should_cancel:
+                self._cleanup_files(exported_files)
+                raise InterruptedError("Export was cancelled by user")
+            
+            object_label = "combined matte" if object_id == COMBINED_OBJECT_ID else f"object {object_id}"
+            self.status_updated.emit(f"Exporting {object_label} ({i+1}/{len(self.output_paths)})...")
+            
+            try:
+                self._export_single(output_path, object_id, current_step, total_progress_steps)
+                exported_files.append(output_path)
                 current_step += self.export_frame_count
+            except InterruptedError:
+                # Re-raise cancel exception after cleanup
+                self._cleanup_files(exported_files)
+                raise
+            except Exception as e:
+                self._cleanup_files(exported_files)
+                raise e
+        
+        if self.should_cancel:
+            self._cleanup_files(exported_files)
+            raise InterruptedError("Export was cancelled by user")
         
         self.status_updated.emit("All exports completed successfully")
-        files_text = "\n".join([os.path.basename(f) for f in self.output_paths])
+        files_text = "\n".join([os.path.basename(f) for f in exported_files])
         frame_range_msg = f" (frames {self.start_frame}-{self.end_frame})" if self.settings.use_inout else ""
-        self.finished.emit(True, f"Successfully exported {len(self.output_paths)} videos{frame_range_msg}:\n{files_text}")
+        self.finished.emit(True, f"Successfully exported {len(exported_files)} videos{frame_range_msg}:\n{files_text}")
     
     def _export_single(self, output_path: str, object_id: int, 
                       progress_offset: int = 0, total_progress_steps: int = None):
-        """Export a single video file to output_path, which is one of the _staged_files()"""
+        """Export a single video file. If it fails or is cancelled, the incomplete file is deleted."""
         if total_progress_steps is None:
             total_progress_steps = self.export_frame_count
         
@@ -220,6 +214,7 @@ class VideoExportWorker(BaseExportWorker):
         has_alpha = 'Alpha' in self.settings.output_type
         
         # Create output container
+        os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)  # the filename can contain subfolders
         # Without write_colr, MOV and MP4 files get no color tags if any of them is unspecified
         is_mov = output_path.lower().endswith(('.mov', '.mp4'))
         container = av.open(output_path, mode='w', options={'movflags': 'write_colr'} if is_mov else {})
@@ -258,6 +253,16 @@ class VideoExportWorker(BaseExportWorker):
         
         for key, value in codec_options.items():
             stream.options[key] = value
+
+        writing = False  # until then, a file that is being replaced is still intact
+
+        def write(packets):
+            nonlocal writing
+            for packet in packets:
+                if not writing:
+                    container.start_encoding()  # creates the file, or fails without touching it
+                    writing = True
+                container.mux(packet)
 
         try:
             pts_counter = 0
@@ -311,7 +316,7 @@ class VideoExportWorker(BaseExportWorker):
                 pts_counter += 1
 
                 # Encode and write
-                container.mux(stream.encode(av_frame))
+                write(stream.encode(av_frame))
 
                 # Update progress
                 current_progress_step = progress_offset + i + 1
@@ -319,13 +324,15 @@ class VideoExportWorker(BaseExportWorker):
                 self.progress_updated.emit(progress)
             
             # Flush remaining frames
-            container.mux(stream.encode())
+            write(stream.encode())
             container.close()
         except BaseException:
             try:
                 container.close()
             except Exception:
                 pass  # e.g. the disk is full; the first error is the one to report
+            if writing:
+                self._cleanup_files([output_path])
             raise
     
     @staticmethod
@@ -339,6 +346,16 @@ class VideoExportWorker(BaseExportWorker):
             return Fraction(60000, 1001)
         else:
             return Fraction(fps).limit_denominator()
+    
+    @staticmethod
+    def _cleanup_files(file_paths: list):
+        """Clean up partially exported files"""
+        for path in file_paths:
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except:
+                    pass
 
 
 class SequenceExportWorker(BaseExportWorker):
@@ -358,17 +375,13 @@ class SequenceExportWorker(BaseExportWorker):
         return sequence_frame_filename(
             self.base_filename, frame_num, ext, self.total_frames, self.sequence_offset
         )
-
-    def _output_paths(self, ext: str) -> list:
-        """Path of every frame of the export"""
-        return [os.path.join(self.settings.output_dir, self._frame_filename(frame_num, ext))
-                for frame_num in range(self.start_frame, self.end_frame + 1)]
     
     def run(self):
         if self._has_nothing_to_export():
             self.finished.emit(False, "No objects found to export")
             return
         try:
+            os.makedirs(self.settings.output_dir, exist_ok=True)  # the filename can contain subfolders
             if self.format.format_id == 'exr':
                 self._export_exr_sequence()
             elif self.format.format_id == 'png':
@@ -416,91 +429,105 @@ class SequenceExportWorker(BaseExportWorker):
         if self.parent_window and hasattr(self.parent_window, 'settings_mgr'):
             object_names = self.parent_window.settings_mgr.get_session_setting("object_names", {})
         
-        with self._staged_files(self._output_paths("exr")) as staged_paths:
-            for i, frame_num in enumerate(range(self.start_frame, self.end_frame + 1)):
-                if self.should_cancel:
-                    raise InterruptedError("Export was cancelled by user")
+        exported_files = []
+        
+        for i, frame_num in enumerate(range(self.start_frame, self.end_frame + 1)):
+            if self.should_cancel:
+                self._cleanup_files(exported_files)
+                raise InterruptedError("Export was cancelled by user")
             
-                self.status_updated.emit(f"Exporting frame {frame_num + 1}/{self.end_frame + 1}...")
+            self.status_updated.emit(f"Exporting frame {frame_num + 1}/{self.end_frame + 1}...")
             
-                try:
-                    exr_data = {}
-                    view_options = self._get_view_options(self.settings.output_type, self.settings.antialias)
+            frame_filename = self._frame_filename(frame_num, "exr")
+            frame_path = os.path.join(output_dir, frame_filename)
+            
+            try:
+                exr_data = {}
+                view_options = self._get_view_options(self.settings.output_type, self.settings.antialias)
                 
-                    # Export each object as a layer
-                    for obj_id in all_object_ids:
-                        mask_array = sammie.update_image(
-                            frame_num, view_options, self.points,
-                            return_numpy=True, object_id_filter=obj_id
-                        )
+                # Export each object as a layer
+                for obj_id in all_object_ids:
+                    mask_array = sammie.update_image(
+                        frame_num, view_options, self.points,
+                        return_numpy=True, object_id_filter=obj_id
+                    )
 
-                        # Always write every layer, black if the object isn't visible, so the
-                        # sequence has no missing frames and the same layers on all of them
-                        if mask_array is None:
-                            mask_array = np.zeros((VideoInfo.height, VideoInfo.width), dtype=np.uint8)
-                        # Convert to grayscale if needed
-                        if len(mask_array.shape) == 3 and mask_array.shape[2] > 1:
-                            mask_array = mask_array[:, :, 0]
+                    # Always write every layer, black if the object isn't visible, so the
+                    # sequence has no missing frames and the same layers on all of them
+                    if mask_array is None:
+                        mask_array = np.zeros((VideoInfo.height, VideoInfo.width), dtype=np.uint8)
+                    # Convert to grayscale if needed
+                    if len(mask_array.shape) == 3 and mask_array.shape[2] > 1:
+                        mask_array = mask_array[:, :, 0]
 
-                        # Normalize to 0-1 range
-                        if mask_array.dtype == np.uint8:
-                            mask_array = mask_array.astype(np.float32) / 255.0
-                        elif mask_array.dtype != np.float32:
-                            mask_array = mask_array.astype(np.float32)
+                    # Normalize to 0-1 range
+                    if mask_array.dtype == np.uint8:
+                        mask_array = mask_array.astype(np.float32) / 255.0
+                    elif mask_array.dtype != np.float32:
+                        mask_array = mask_array.astype(np.float32)
 
-                        # Generate layer name
-                        object_name = object_names.get(str(obj_id), "")
-                        if obj_id == COMBINED_OBJECT_ID:
-                            layer_name = 'Combined.Y'
-                        elif object_name:
-                            sanitized_name = self._sanitize_name(object_name)
-                            layer_name = f'{obj_id}_{sanitized_name}.Y'
-                        else:
-                            layer_name = f'Object_{obj_id}.Y'
+                    # Generate layer name
+                    object_name = object_names.get(str(obj_id), "")
+                    if obj_id == COMBINED_OBJECT_ID:
+                        layer_name = 'Combined.Y'
+                    elif object_name:
+                        sanitized_name = self._sanitize_name(object_name)
+                        layer_name = f'{obj_id}_{sanitized_name}.Y'
+                    else:
+                        layer_name = f'Object_{obj_id}.Y'
 
-                        exr_data[layer_name] = mask_array
+                    exr_data[layer_name] = mask_array
 
-                    # Include original frame if requested
-                    if self.settings.include_original:
-                        original_view_options = {'view_mode': 'None'}
-                        original_array = sammie.update_image(
-                            frame_num, original_view_options, self.points,
-                            return_numpy=True, object_id_filter=None
-                        )
+                # Include original frame if requested
+                if self.settings.include_original:
+                    original_view_options = {'view_mode': 'None'}
+                    original_array = sammie.update_image(
+                        frame_num, original_view_options, self.points,
+                        return_numpy=True, object_id_filter=None
+                    )
                     
-                        if original_array is None:
-                            raise ExportError(f"Export stopped: the original image of frame {frame_num} "
-                                              "can't be read. See the console for details.")
-                        if original_array.dtype == np.uint8:
-                            original_array = original_array.astype(np.float32) / 255.0
-                        elif original_array.dtype != np.float32:
-                            original_array = original_array.astype(np.float32)
-                        
-                        # Convert sRGB-encoded values to linear for exr
-                        original_array = np.clip(original_array, 0.0, 1.0)
-                        original_array = np.where(original_array <= 0.04045, original_array / 12.92, ((original_array + 0.055) / 1.055) ** 2.4).astype(np.float32)
-                        
-                        # Split RGB channels
-                        if len(original_array.shape) == 3 and original_array.shape[2] >= 3:
-                            exr_data['R'] = original_array[:, :, 0]
-                            exr_data['G'] = original_array[:, :, 1]
-                            exr_data['B'] = original_array[:, :, 2]
-                        else:
-                            exr_data['Y'] = original_array
+                    if original_array is None:
+                        raise ExportError(f"Export stopped: the original image of frame {frame_num} "
+                                          "can't be read. See the console for details.")
+                    if original_array.dtype == np.uint8:
+                        original_array = original_array.astype(np.float32) / 255.0
+                    elif original_array.dtype != np.float32:
+                        original_array = original_array.astype(np.float32)
+                    
+                    # Convert sRGB-encoded values to linear for exr
+                    original_array = np.clip(original_array, 0.0, 1.0)
+                    original_array = np.where(original_array <= 0.04045, original_array / 12.92, ((original_array + 0.055) / 1.055) ** 2.4).astype(np.float32)
+                    
+                    # Split RGB channels
+                    if len(original_array.shape) == 3 and original_array.shape[2] >= 3:
+                        exr_data['R'] = original_array[:, :, 0]
+                        exr_data['G'] = original_array[:, :, 1]
+                        exr_data['B'] = original_array[:, :, 2]
+                    else:
+                        exr_data['Y'] = original_array
                 
-                    # Write EXR file
-                    self._write_exr_file(staged_paths[i], exr_data)
+                # Write EXR file
+                self._write_exr_file(frame_path, exr_data)
+                exported_files.append(frame_path)
                 
-                    progress = int((i + 1) / self.export_frame_count * 100)
-                    self.progress_updated.emit(progress)
+                progress = int((i + 1) / self.export_frame_count * 100)
+                self.progress_updated.emit(progress)
                 
-                except Exception as e:
-                    print(f"Error exporting frame {frame_num + 1}: {e}")
-                    raise
+            except InterruptedError:
+                # Re-raise cancel exception
+                raise
+            except Exception as e:
+                print(f"Error exporting frame {frame_num + 1}: {e}")
+                self._cleanup_files(exported_files)
+                raise e
+        
+        if self.should_cancel:
+            self._cleanup_files(exported_files)
+            raise InterruptedError("Export was cancelled by user")
         
         self.status_updated.emit("EXR sequence export completed")
         frame_range_msg = f" (frames {self.start_frame}-{self.end_frame})" if self.settings.use_inout else ""
-        message = f"Successfully exported {self.export_frame_count} EXR frames{frame_range_msg} to {output_dir}"
+        message = f"Successfully exported {len(exported_files)} EXR frames{frame_range_msg} to {output_dir}"
         if skipped_ids:
             skipped_text = ", ".join(f"object {i}" for i in skipped_ids)
             message += (f"\n\nSkipped {skipped_text}: they can't be extracted from the combined matte "
@@ -513,51 +540,65 @@ class SequenceExportWorker(BaseExportWorker):
         object_id_filter = None if self.settings.object_id == -1 else self.settings.object_id
         has_alpha = 'Alpha' in self.settings.output_type
         
-        with self._staged_files(self._output_paths("png")) as staged_paths:
-            for i, frame_num in enumerate(range(self.start_frame, self.end_frame + 1)):
-                if self.should_cancel:
-                    raise InterruptedError("Export was cancelled by user")
+        exported_files = []
+        
+        for i, frame_num in enumerate(range(self.start_frame, self.end_frame + 1)):
+            if self.should_cancel:
+                self._cleanup_files(exported_files)
+                raise InterruptedError("Export was cancelled by user")
             
-                self.status_updated.emit(f"Exporting frame {frame_num + 1}/{self.end_frame + 1}...")
+            self.status_updated.emit(f"Exporting frame {frame_num + 1}/{self.end_frame + 1}...")
             
-                try:
-                    # Get frame data
-                    view_options = self._get_view_options(self.settings.output_type, self.settings.antialias)
-                    frame_array = sammie.update_image(
-                        frame_num, view_options, self.points,
-                        return_numpy=True, object_id_filter=object_id_filter
-                    )
+            frame_filename = self._frame_filename(frame_num, "png")
+            frame_path = os.path.join(output_dir, frame_filename)
+            
+            try:
+                # Get frame data
+                view_options = self._get_view_options(self.settings.output_type, self.settings.antialias)
+                frame_array = sammie.update_image(
+                    frame_num, view_options, self.points,
+                    return_numpy=True, object_id_filter=object_id_filter
+                )
                 
-                    if frame_array is None:
-                        raise self._no_image_error(frame_num)
+                if frame_array is None:
+                    raise self._no_image_error(frame_num)
 
-                    # Handle alpha channel
-                    if has_alpha and frame_array.shape[2] != 4:
-                        alpha_channel = np.full((frame_array.shape[0], frame_array.shape[1], 1), 255, dtype=np.uint8)
-                        frame_array = np.concatenate([frame_array, alpha_channel], axis=2)
-                    elif not has_alpha and frame_array.shape[2] == 4:
-                        frame_array = frame_array[:, :, :3]
+                # Handle alpha channel
+                if has_alpha and frame_array.shape[2] != 4:
+                    alpha_channel = np.full((frame_array.shape[0], frame_array.shape[1], 1), 255, dtype=np.uint8)
+                    frame_array = np.concatenate([frame_array, alpha_channel], axis=2)
+                elif not has_alpha and frame_array.shape[2] == 4:
+                    frame_array = frame_array[:, :, :3]
 
-                    # Save PNG
-                    if has_alpha:
-                        bgra = cv2.cvtColor(frame_array, cv2.COLOR_RGBA2BGRA)
-                    else:
-                        bgra = cv2.cvtColor(frame_array, cv2.COLOR_RGB2BGR)
-                    ok, encoded = cv2.imencode('.png', bgra, [cv2.IMWRITE_PNG_COMPRESSION, 4])
-                    if not ok:
-                        raise RuntimeError(f"Failed to encode PNG for frame {frame_num + 1}")
-                    encoded.tofile(staged_paths[i])
+                # Save PNG
+                if has_alpha:
+                    bgra = cv2.cvtColor(frame_array, cv2.COLOR_RGBA2BGRA)
+                else:
+                    bgra = cv2.cvtColor(frame_array, cv2.COLOR_RGB2BGR)
+                ok, encoded = cv2.imencode('.png', bgra, [cv2.IMWRITE_PNG_COMPRESSION, 4])
+                if not ok:
+                    raise RuntimeError(f"Failed to encode PNG for frame {frame_num + 1}")
+                encoded.tofile(frame_path)
+                exported_files.append(frame_path)
                 
-                    progress = int((i + 1) / self.export_frame_count * 100)
-                    self.progress_updated.emit(progress)
+                progress = int((i + 1) / self.export_frame_count * 100)
+                self.progress_updated.emit(progress)
                 
-                except Exception as e:
-                    print(f"Error exporting frame {frame_num + 1}: {e}")
-                    raise
+            except InterruptedError:
+                # Re-raise cancel exception
+                raise
+            except Exception as e:
+                print(f"Error exporting frame {frame_num + 1}: {e}")
+                self._cleanup_files(exported_files)
+                raise e
+        
+        if self.should_cancel:
+            self._cleanup_files(exported_files)
+            raise InterruptedError("Export was cancelled by user")
         
         self.status_updated.emit("PNG sequence export completed")
         frame_range_msg = f" (frames {self.start_frame}-{self.end_frame})" if self.settings.use_inout else ""
-        self.finished.emit(True, f"Successfully exported {self.export_frame_count} PNG frames{frame_range_msg} to {output_dir}")
+        self.finished.emit(True, f"Successfully exported {len(exported_files)} PNG frames{frame_range_msg} to {output_dir}")
     
     @staticmethod
     def _write_exr_file(filepath: str, data_dict: dict, color_space: int = 1):
@@ -592,3 +633,13 @@ class SequenceExportWorker(BaseExportWorker):
             
         except Exception as e:
             raise RuntimeError(f"Failed to write EXR file: {e}")
+    
+    @staticmethod
+    def _cleanup_files(file_paths: list):
+        """Clean up partially exported files"""
+        for path in file_paths:
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except:
+                    pass
