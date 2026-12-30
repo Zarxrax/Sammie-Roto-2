@@ -5,9 +5,8 @@ import numpy as np
 import shutil
 import re
 import zipfile
-import threading
-import queue
 import multiprocessing
+from concurrent.futures import ThreadPoolExecutor
 import av
 from fractions import Fraction
 from tqdm import tqdm
@@ -590,7 +589,7 @@ def load_smoothing_model():
 # View / display handlers
 # .........................................................................................
 
-def update_image(slider_value, view_options, points, return_numpy=False, object_id_filter=None, preview_mask=None, preview_object_id=None):
+def _render_view(slider_value, view_options, points, return_numpy=False, object_id_filter=None, preview_mask=None, preview_object_id=None):
     """Main image update function - delegates to specific view handlers
 
     Args:
@@ -630,6 +629,18 @@ def update_image(slider_value, view_options, points, return_numpy=False, object_
         return _handle_none_view(slider_value, return_numpy)
     else:
         print(f"Unknown view mode: {view_mode}")
+        return None
+
+
+def update_image(slider_value, view_options, points, return_numpy=False, **kwargs):
+    """_render_view, but for the viewer a damaged file is only logged, so that it
+    can't interrupt the caller (e.g. resuming a session). Exports still raise."""
+    try:
+        return _render_view(slider_value, view_options, points, return_numpy, **kwargs)
+    except OSError as e:
+        if return_numpy:
+            raise
+        print(e)
         return None
 
 
@@ -1207,36 +1218,12 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
     settings_mgr = get_settings_manager()
     frame_format = settings_mgr.get_app_setting("frame_format", "png")
 
-    # --- Threaded frame writing setup ---
-    save_q = queue.Queue(maxsize=100)
     num_workers = max(2, multiprocessing.cpu_count() // 2)
-
-    def save_worker():
-        while True:
-            item = save_q.get()
-            if item is None:
-                save_q.task_done()
-                break
-            path, frame = item
-            try:
-                core.imwrite(path, frame)
-            except Exception as e:
-                print(f"Error writing {path}: {e}")
-                write_errors.append(str(e))
-            save_q.task_done()
-
-    write_errors = []  # filled by writer threads; list.append is thread-safe
-    writers = []
-    for _ in range(num_workers):
-        t = threading.Thread(target=save_worker, daemon=True)
-        t.start()
-        writers.append(t)
-
     cancelled = False
-    decode_error = None
 
     try:
-        with tqdm(total=total_frames or None) as progress:
+        # Frames are written on background threads. A failed write raises here.
+        with tqdm(total=total_frames or None) as progress, core.BackgroundTasks(num_workers) as saver:
             for frame in container.decode(stream):
                 frame_rgb = frame.reformat(
                     format="rgb24",
@@ -1259,7 +1246,7 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
                 frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
 
                 frame_filename = os.path.join(staging_frames, f"{frame_count:05d}.{frame_format}")
-                save_q.put((frame_filename, frame_bgr))
+                saver.submit(core.imwrite, frame_filename, frame_bgr)
                 frame_count += 1
                 progress.update(1)
 
@@ -1267,45 +1254,20 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
                     progress_dialog.setValue(frame_count * 100 // total_frames)
                 QApplication.processEvents()
 
-                if progress_dialog.wasCanceled() or write_errors:
+                if progress_dialog.wasCanceled():
                     cancelled = True
                     break
-    except Exception as e:
-        # Corrupt data or a failing decoder: shut the writers down below and clean up
-        decode_error = e
-        cancelled = True
+    except Exception:
+        # Corrupt data, a failing decoder or a frame that could not be written
+        progress_dialog.close()
+        raise
     finally:
         container.close()
 
     if cancelled:
-        # Drain the queue without processing so workers can be shut down cleanly
-        while not save_q.empty():
-            try:
-                save_q.get_nowait()
-                save_q.task_done()
-            except queue.Empty:
-                break
-        for _ in writers:
-            save_q.put(None)
-        for t in writers:
-            t.join()
         progress_dialog.close()
-        if decode_error is not None:
-            raise decode_error
-        if write_errors:
-            raise IOError(f"Video import aborted, failed to write frames: {write_errors[0]}")
         print("Operation cancelled by user.")
         return 0
-
-    save_q.join()
-    for _ in writers:
-        save_q.put(None)
-    for t in writers:
-        t.join()
-
-    if write_errors:
-        progress_dialog.close()
-        raise IOError(f"Video import failed, {len(write_errors)} frame(s) not written: {write_errors[0]}")
 
     progress_dialog.setValue(100)
     progress_dialog.close()
@@ -1550,14 +1512,15 @@ def _load_images(files_to_load, sequence_base_name, parent_window, staging_dir, 
         show_message_dialog(parent_window, title="Error", message=message, type="critical")
         return 0
 
-    for frame_count, source_path in enumerate(files_to_load):
+    def import_frame(frame_count, source_path):
+        """Import one file on a worker thread. Returns an error message, or None."""
         image = read_image(source_path)
         # Every frame number must exist and share one size: the models and the
         # exporters index frames 0..N-1 and assume a fixed frame size.
         if image is None:
-            return abort(f"Could not load image: {source_path}")
+            return f"Could not load image: {source_path}"
         if image.shape[:2] != first_image.shape[:2]:
-            return abort(
+            return (
                 f"Image size differs from the first image of the sequence: {source_path} "
                 f"({image.shape[1]}x{image.shape[0]} instead of {first_image.shape[1]}x{first_image.shape[0]})")
 
@@ -1570,12 +1533,25 @@ def _load_images(files_to_load, sequence_base_name, parent_window, staging_dir, 
             frame_filename = os.path.join(staging_frames, f"{frame_count:05d}.{app_frame_format}")
             core.imwrite(frame_filename, image)
 
-        progress_dialog.setValue((frame_count + 1) * 100 // len(files_to_load))
-        QApplication.processEvents()
+    # Few workers, because decoding large EXR files takes a lot of RAM
+    pool = ThreadPoolExecutor(min(4, os.cpu_count() or 1))
+    try:
+        results = pool.map(import_frame, range(len(files_to_load)), files_to_load)
+        for done, error in enumerate(results, 1):
+            if error:
+                break
 
-        if progress_dialog.wasCanceled():
-            progress_dialog.close()
-            return 0
+            progress_dialog.setValue(done * 100 // len(files_to_load))
+            QApplication.processEvents()
+
+            if progress_dialog.wasCanceled():
+                progress_dialog.close()
+                return 0
+    finally:
+        pool.shutdown(cancel_futures=True)  # no worker may still write into the staging folder
+
+    if error:
+        return abort(error)
 
     progress_dialog.setValue(100)
 

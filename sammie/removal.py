@@ -5,6 +5,7 @@ import numpy as np
 import torch
 import shutil
 import gc
+from concurrent.futures import ThreadPoolExecutor
 from tqdm import tqdm
 from sammie import core
 from sammie.worker_thread import BackgroundJob, CancelledError
@@ -424,18 +425,7 @@ class RemovalManager(core.CallbackMixin):
             tqdm.write("No objects found — returning empty frame/mask arrays.")
             return [], []
 
-        frames = []
-        masks = []
-        total = end_frame - start_frame + 1
-
-        for i, frame_number in enumerate(range(start_frame, end_frame + 1)):
-            progress_dialog.setLabelText(f"Loading frames and masks... ({i}/{total})")
-            if progress_dialog.maximum() > 0:
-                progress_dialog.setValue(int(i / total * 100))
-            if progress_dialog.wasCanceled():
-                tqdm.write("User cancelled while loading frames.")
-                return None
-
+        def load(frame_number):
             frame_path = os.path.join(core.frames_dir, f"{frame_number:05d}.{extension}")
 
             # Load frame
@@ -457,9 +447,29 @@ class RemovalManager(core.CallbackMixin):
             frame = self._resize_for_model(frame, resize_fn, crop_rect, process_size)
             combined_mask = self._resize_for_model(combined_mask, resize_fn, crop_rect, process_size, mask=True)
             combined_mask = ((combined_mask > 127) * 255).astype(np.uint8)
+            return frame, combined_mask
 
-            frames.append(frame)
-            masks.append(combined_mask)
+        frames = []
+        masks = []
+        total = end_frame - start_frame + 1
+
+        # Read in parallel (OpenCV releases the GIL); results arrive in frame order
+        pool = ThreadPoolExecutor(min(8, os.cpu_count() or 1))
+        try:
+            results = pool.map(load, range(start_frame, end_frame + 1))
+            for i in range(total):
+                progress_dialog.setLabelText(f"Loading frames and masks... ({i}/{total})")
+                if progress_dialog.maximum() > 0:
+                    progress_dialog.setValue(int(i / total * 100))
+                if progress_dialog.wasCanceled():
+                    tqdm.write("User cancelled while loading frames.")
+                    return None
+
+                frame, mask = next(results)
+                frames.append(frame)
+                masks.append(mask)
+        finally:
+            pool.shutdown(cancel_futures=True)  # drop queued frames after a cancel or error
 
         tqdm.write(f"Loaded {len(frames)} frames and masks into memory.")
         return frames, masks

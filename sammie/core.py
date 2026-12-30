@@ -535,8 +535,10 @@ def load_masks_for_frame(frame_number, points, return_combined=True, object_id_f
         mask_filename = os.path.join(folder, f"{frame_number:05d}", matte_filename(object_id))
         if os.path.exists(mask_filename):
             mask = cv2.imread(mask_filename, cv2.IMREAD_GRAYSCALE)
-            if mask is not None:
-                individual_masks[object_id] = mask
+            if mask is None:
+                raise OSError(f"Could not read {mask_filename}. The file is damaged. "
+                              "Run tracking or matting again to rewrite it.")
+            individual_masks[object_id] = mask
         else:
             # if mask doesn't exist, create a blank frame
             individual_masks[object_id] = np.zeros((VideoInfo.height, VideoInfo.width), dtype=np.uint8)

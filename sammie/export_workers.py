@@ -11,7 +11,7 @@ import Imath
 from fractions import Fraction
 from PySide6.QtCore import QThread, Signal
 from sammie import sammie
-from sammie.core import VideoInfo, has_combined_matte, COMBINED_OBJECT_ID, frames_missing_split_masks
+from sammie.core import BackgroundTasks, VideoInfo, has_combined_matte, COMBINED_OBJECT_ID, frames_missing_split_masks
 from sammie.export_formats import ExportSettings, FormatRegistry
 import re
 
@@ -542,56 +542,57 @@ class SequenceExportWorker(BaseExportWorker):
         
         exported_files = []
         
-        for i, frame_num in enumerate(range(self.start_frame, self.end_frame + 1)):
-            if self.should_cancel:
-                self._cleanup_files(exported_files)
-                raise InterruptedError("Export was cancelled by user")
-            
-            self.status_updated.emit(f"Exporting frame {frame_num + 1}/{self.end_frame + 1}...")
-            
-            frame_filename = self._frame_filename(frame_num, "png")
-            frame_path = os.path.join(output_dir, frame_filename)
-            
+        def save(frame_array, frame_path):
+            """Encode and write one frame. Runs on a worker thread."""
+            code = cv2.COLOR_RGBA2BGRA if has_alpha else cv2.COLOR_RGB2BGR
+            ok, encoded = cv2.imencode('.png', cv2.cvtColor(frame_array, code),
+                                       [cv2.IMWRITE_PNG_COMPRESSION, 4])
+            if not ok:
+                raise RuntimeError(f"Failed to encode PNG {frame_path}")
             try:
-                # Get frame data
-                view_options = self._get_view_options(self.settings.output_type, self.settings.antialias)
-                frame_array = sammie.update_image(
-                    frame_num, view_options, self.points,
-                    return_numpy=True, object_id_filter=object_id_filter
-                )
-                
-                if frame_array is None:
-                    raise self._no_image_error(frame_num)
-
-                # Handle alpha channel
-                if has_alpha and frame_array.shape[2] != 4:
-                    alpha_channel = np.full((frame_array.shape[0], frame_array.shape[1], 1), 255, dtype=np.uint8)
-                    frame_array = np.concatenate([frame_array, alpha_channel], axis=2)
-                elif not has_alpha and frame_array.shape[2] == 4:
-                    frame_array = frame_array[:, :, :3]
-
-                # Save PNG
-                if has_alpha:
-                    bgra = cv2.cvtColor(frame_array, cv2.COLOR_RGBA2BGRA)
-                else:
-                    bgra = cv2.cvtColor(frame_array, cv2.COLOR_RGB2BGR)
-                ok, encoded = cv2.imencode('.png', bgra, [cv2.IMWRITE_PNG_COMPRESSION, 4])
-                if not ok:
-                    raise RuntimeError(f"Failed to encode PNG for frame {frame_num + 1}")
                 encoded.tofile(frame_path)
-                exported_files.append(frame_path)
-                
-                progress = int((i + 1) / self.export_frame_count * 100)
-                self.progress_updated.emit(progress)
-                
-            except InterruptedError:
-                # Re-raise cancel exception
+            except OSError:
+                self._cleanup_files([frame_path])  # several writes can fail at once if the disk is full
                 raise
-            except Exception as e:
-                print(f"Error exporting frame {frame_num + 1}: {e}")
-                self._cleanup_files(exported_files)
-                raise e
-        
+            exported_files.append(frame_path)
+
+        try:
+            # Frames are rendered here one at a time, then encoded and written in the background
+            with BackgroundTasks() as saver:
+                for i, frame_num in enumerate(range(self.start_frame, self.end_frame + 1)):
+                    if self.should_cancel:
+                        break
+
+                    self.status_updated.emit(f"Exporting frame {frame_num + 1}/{self.end_frame + 1}...")
+
+                    frame_path = os.path.join(output_dir, self._frame_filename(frame_num, "png"))
+
+                    # Get frame data
+                    view_options = self._get_view_options(self.settings.output_type, self.settings.antialias)
+                    frame_array = sammie.update_image(
+                        frame_num, view_options, self.points,
+                        return_numpy=True, object_id_filter=object_id_filter
+                    )
+
+                    if frame_array is None:
+                        raise self._no_image_error(frame_num)
+
+                    # Handle alpha channel
+                    if has_alpha and frame_array.shape[2] != 4:
+                        alpha_channel = np.full((frame_array.shape[0], frame_array.shape[1], 1), 255, dtype=np.uint8)
+                        frame_array = np.concatenate([frame_array, alpha_channel], axis=2)
+                    elif not has_alpha and frame_array.shape[2] == 4:
+                        frame_array = frame_array[:, :, :3]
+
+                    saver.submit(save, frame_array, frame_path)
+
+                    self.progress_updated.emit(int((i + 1) / self.export_frame_count * 100))
+        except Exception as e:
+            # The with block has finished all writes, so none can recreate a removed file
+            print(f"Error exporting PNG sequence: {e}")
+            self._cleanup_files(exported_files)
+            raise
+
         if self.should_cancel:
             self._cleanup_files(exported_files)
             raise InterruptedError("Export was cancelled by user")

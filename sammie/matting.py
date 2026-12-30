@@ -147,14 +147,13 @@ class MattingManager(core.CallbackMixin):
         return core.get_frame_range()
 
     def _collect_image_paths(self, start_frame, end_frame):
-        """Return a list of existing frame image paths in [start_frame, end_frame]."""
+        """
+        Frame image paths for [start_frame, end_frame]. Missing files stay in the list,
+        because frames are found by position: reading one raises an error.
+        """
         extension = core.get_frame_extension()
-        images = []
-        for frame_number in range(start_frame, end_frame + 1):
-            image_filename = os.path.join(core.frames_dir, f"{frame_number:05d}.{extension}")
-            if os.path.exists(image_filename):
-                images.append(image_filename)
-        return images
+        return [os.path.join(core.frames_dir, f"{frame_number:05d}.{extension}")
+                for frame_number in range(start_frame, end_frame + 1)]
 
     def clear_matting(self):
         """Clear matting data"""
