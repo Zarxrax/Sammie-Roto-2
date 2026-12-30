@@ -592,9 +592,9 @@ class PointTable(QTableWidget):
         self.point_selected.emit([])
         
         
-        # Delete only the masks the points belonged to, then replay points to regenerate them
+        # Remove only the masks the points belonged to, then replay points to regenerate them
         if removed_points and hasattr(self, 'parent_window'):
-            core.remove_masks_of_points(removed_points)
+            self.parent_window.point_manager.remove_masks_of_points(removed_points)
             self.parent_window._invalidate_deduplication()
 
             # Replay points to regenerate masks for affected frames 
