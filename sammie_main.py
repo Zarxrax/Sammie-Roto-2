@@ -57,13 +57,8 @@ def log_exception(exc_type, exc_value, exc_traceback):
     error_message += ''.join(tb_lines)
     error_message += "-" * 50 + "\n"
     
-    try:
-        with open("sammie_debug.log", "w", encoding="utf-8") as f:
-            f.write(error_message)
-    except:
-        pass  # Don't let logging errors crash the app
-        
-    # Also send to console redirect if it exists
+    # The console redirect also writes to sammie_debug.log. Opening the file here as well
+    # would erase what it has logged so far.
     if hasattr(sys, 'stdout') and hasattr(sys.stdout, 'write'):
         try:
             sys.stdout.write(error_message)
