@@ -2211,6 +2211,15 @@ class MainWindow(QMainWindow):
                 self.segmentation_tab.sam_model_combo.setCurrentText(previous_model)
             return
 
+        if self._switch_segmentation_model(model):
+            settings_mgr = get_settings_manager()
+            settings_mgr.set_session_setting("sam_model", model)
+            settings_mgr.set_app_setting("default_sam_model", model)
+
+    def _switch_segmentation_model(self, model):
+        """Replace the current SAM model, or keep it if the other one can't be loaded.
+        Returns True if the model was replaced."""
+        previous_model = self.sam_manager.loaded_model_name
         progress = QProgressDialog("Loading...", None, 0, 0, self)
         progress.setWindowTitle("Please Wait")
         progress.setModal(True)
@@ -2219,16 +2228,34 @@ class MainWindow(QMainWindow):
 
         try:
             self._replace_segmentation_model(model)
-            settings_mgr = get_settings_manager()
-            settings_mgr.set_session_setting("sam_model", model)
-            settings_mgr.set_app_setting("default_sam_model", model)
+            return True
         except Exception as e:
             self._report_model_error(e)
             if previous_model is not None:
                 self._replace_segmentation_model(previous_model)
                 self.segmentation_tab.sam_model_combo.setCurrentText(previous_model)
+            return False
         finally:
             progress.close()
+
+    def _prepare_session_model(self):
+        """Prepare the SAM model for the footage that was just loaded. If the session uses
+        another model than the loaded one, e.g. in a project saved with it, switch to that one."""
+        loaded_model = self.sam_manager.loaded_model_name
+        model = self.settings_mgr.get_session_setting("sam_model", "Base")
+        if loaded_model is None or model == loaded_model:
+            self.sam_manager.initialize_predictor()
+            return
+        is_known = self.segmentation_tab.sam_model_combo.findText(model) >= 0
+        if is_known and ensure_models(model, parent=self):
+            if self._switch_segmentation_model(model):  # also prepares it for the footage
+                return
+        else:
+            print(f"The {model} model of this session is not available, using {loaded_model}")
+            self.sam_manager.initialize_predictor()
+        # Show the model that is really in use
+        self.settings_mgr.set_session_setting("sam_model", loaded_model)
+        self.segmentation_tab.sam_model_combo.setCurrentText(loaded_model)
 
     def _replace_segmentation_model(self, model):
         """Unload the current SAM model, then load another and prepare it for the current video"""
@@ -2977,7 +3004,7 @@ class MainWindow(QMainWindow):
                 print(f"Loaded {framecount} frames")
                 
                 # Initialize the predictor
-                self.sam_manager.initialize_predictor()
+                self._prepare_session_model()
 
                 # Enable load model button
                 self.sidebar.segmentation_tab.sam_model_btn.setEnabled(True)
@@ -3015,7 +3042,7 @@ class MainWindow(QMainWindow):
         if framecount is not None and framecount > 0:
             print(f"Loaded {framecount} frames")
             # initialize the predictor
-            self.sam_manager.initialize_predictor()
+            self._prepare_session_model()
             # Enable load model button
             self.sidebar.segmentation_tab.sam_model_btn.setEnabled(True)
             # Update frame slider range
