@@ -661,14 +661,16 @@ class MatAnyManager(MattingManager):
         # stay in MatAnyone's memory under the same label and pull this matte towards it.
         self.processor = self._new_processor()
 
-        # Load and validate the first keyframe mask
-        mask, original_size = self._load_mask_for_matting(object_id, first_keyframe, device,
-                                                          combine_ids=combine_ids)
-        if mask is None:
-            raise RuntimeError(f"There is no mask for {core.object_label(object_id)} on frame {first_keyframe}.")
+        # A mask can be empty (the object left the shot), but it has to exist
+        for keyframe in keyframes:
+            if not any(self._is_tracked(i, keyframe) for i in combine_ids or [object_id]):
+                raise RuntimeError(f"There is no mask for {core.object_label(object_id)} on frame {keyframe}.")
 
         # Special case for single frame
         if len(images) == 1:
+            if self._write_blank_mattes(object_id, [start_frame], combine_ids, progress_dialog, pbar) is None:
+                return not progress_dialog.wasCanceled()
+            mask, original_size = self._load_mask_for_matting(object_id, start_frame, device, combine_ids=combine_ids)
             return self._process_single_frame(images[0], mask, object_id, original_size, device,
                                                frame_number=start_frame, pbar=pbar)
 
@@ -676,11 +678,20 @@ class MatAnyManager(MattingManager):
 
         # 1. Process backward from first keyframe to start_frame
         if first_keyframe > start_frame:
-            success = self._process_backward(images, mask, object_id, first_keyframe,
-                                             original_size, device, progress_dialog, current_operations,
-                                             total_operations, parent_window, pbar, start_frame_offset=start_frame)
-            if not success:
+            # If the object isn't visible on the keyframe, start from the closest frame before it where it is
+            first_visible = self._write_blank_mattes(object_id, range(first_keyframe, start_frame - 1, -1),
+                                                     combine_ids, progress_dialog, pbar)
+            if progress_dialog.wasCanceled():
                 return False
+            if first_visible is not None:
+                mask, original_size = self._load_mask_for_matting(object_id, first_visible, device,
+                                                                  combine_ids=combine_ids)
+                success = self._process_backward(images, mask, object_id, first_visible,
+                                                 original_size, device, progress_dialog,
+                                                 current_operations + first_keyframe - first_visible,
+                                                 total_operations, parent_window, pbar, start_frame_offset=start_frame)
+                if not success:
+                    return False
             current_operations += first_keyframe - start_frame
 
         # 2. Process forward segments between keyframes
@@ -695,28 +706,54 @@ class MatAnyManager(MattingManager):
                 # is background, which would remove it from the matte again.
                 self.processor = self._new_processor()
 
-            # Load mask for current keyframe (refresh for each segment)
-            mask, original_size = self._load_mask_for_matting(object_id, current_keyframe, device,
-                                                              combine_ids=combine_ids)
-            if mask is None:
-                raise RuntimeError(f"There is no mask for {core.object_label(object_id)} on frame {current_keyframe}.")
-
             # Determine end frame for this segment
             if i == len(keyframes) - 1:
                 end_frame = frame_count  # Last keyframe - process to end of range
             else:
                 end_frame = keyframes[i + 1]  # Process to next keyframe (exclusive)
 
-            # Process this forward segment
+            # Process this forward segment. If the object isn't visible on the keyframe,
+            # start from the next frame where it is
             if end_frame > current_keyframe:
-                success = self._process_forward(images, mask, object_id, current_keyframe, original_size,
-                                                device, progress_dialog, current_operations, total_operations,
-                                                parent_window, end_frame, pbar, start_frame_offset=start_frame)
-                if not success:
+                first_visible = self._write_blank_mattes(object_id, range(current_keyframe, end_frame),
+                                                         combine_ids, progress_dialog, pbar)
+                if progress_dialog.wasCanceled():
                     return False
+                if first_visible is not None:
+                    # Refresh the mask for each segment
+                    mask, original_size = self._load_mask_for_matting(object_id, first_visible, device,
+                                                                      combine_ids=combine_ids)
+                    success = self._process_forward(images, mask, object_id, first_visible, original_size,
+                                                    device, progress_dialog,
+                                                    current_operations + first_visible - current_keyframe,
+                                                    total_operations, parent_window, end_frame, pbar,
+                                                    start_frame_offset=start_frame)
+                    if not success:
+                        return False
                 current_operations += end_frame - current_keyframe
 
         return True
+
+    def _write_blank_mattes(self, object_id, frame_numbers, combine_ids, progress_dialog, pbar):
+        """
+        Write a black matte on each frame, in order, until one where the object is visible.
+        Returns that frame, or None if there is none or the user cancelled.
+        """
+        for frame_number in frame_numbers:
+            mask = core.load_postprocessed_masks_for_frame(
+                frame_number, combine_ids or self._all_object_ids, return_combined=True,
+                object_id_filter=None if combine_ids else object_id)
+            if mask is not None and np.any(mask):
+                return frame_number
+
+            mat_filename = os.path.join(core.matting_dir, f"{frame_number:05d}", core.matte_filename(object_id))
+            os.makedirs(os.path.dirname(mat_filename), exist_ok=True)
+            core.imwrite(mat_filename, np.zeros((core.VideoInfo.height, core.VideoInfo.width), dtype=np.uint8))
+            pbar.update(1)
+            QApplication.processEvents()
+            if progress_dialog.wasCanceled():
+                return None
+        return None
 
     def _process_single_frame(self, frame_path, mask, object_id, original_size, device, frame_number=0, pbar=None):
         """Process a single frame for matting"""
