@@ -1537,6 +1537,9 @@ def _load_images(files_to_load, sequence_base_name, parent_window, staging_dir, 
             if progress_dialog.wasCanceled():
                 progress_dialog.close()
                 return 0
+    except Exception:
+        progress_dialog.close()  # e.g. the disk is full; it is modal, so it would block the main window
+        raise
     finally:
         pool.shutdown(cancel_futures=True)  # no worker may still write into the staging folder
 
