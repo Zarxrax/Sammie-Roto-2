@@ -464,23 +464,13 @@ class SamManager(core.CallbackMixin):
 
     def track_objects(self, parent_window):
         """Track all objects across the full in/out point range (or the entire video)."""
-        frame_count = core.VideoInfo.total_frames
-        settings_mgr = get_settings_manager()
-        in_point = settings_mgr.get_session_setting("in_point", None)
-        out_point = settings_mgr.get_session_setting("out_point", None)
-        if in_point is None:
-            in_point = 0
-        frames_to_track = None
-        total_frames = frame_count
-        if out_point is not None:
-            frames_to_track = out_point - in_point
-            total_frames = frames_to_track + 1
+        start_frame, end_frame, total_frames = core.get_frame_range()
 
         last_frame_idx, cancelled = self._propagate(
-            parent_window, start_frame_idx=in_point, max_frame_num_to_track=frames_to_track, reverse=False)
+            parent_window, start_frame_idx=start_frame, max_frame_num_to_track=end_frame - start_frame, reverse=False)
 
         if not cancelled:
-            self.propagated = (total_frames == frame_count)
+            self.propagated = (total_frames == core.VideoInfo.total_frames)  # only if the entire video was tracked
             print("Tracking completed")
             return 1
         else:
