@@ -43,7 +43,6 @@ class RemovalManager(core.CallbackMixin):
         Returns:
             True if successful, False/0 if cancelled or failed
         """
-        self.propagated = False
         if not self.ensure_removal_models(method, parent_window):
             return False
 
@@ -231,7 +230,6 @@ class RemovalManager(core.CallbackMixin):
         frame_count = core.VideoInfo.total_frames
         settings_mgr = get_settings_manager()
         device = core.DeviceManager.get_device()
-        self.propagated = False
 
         # Determine frame range to process
         start_frame, end_frame, frames_to_process = core.get_frame_range()
@@ -478,6 +476,7 @@ class RemovalManager(core.CallbackMixin):
         """Composite one processed RGB uint8 frame and write it. Safe to run on a worker thread."""
         composited = self.composite_removal_over_original(frame, frame_number, points, crop_rect=crop_rect)
         output_path = os.path.join(core.removal_dir, f"{frame_number:05d}.{extension}")
+        self.propagated = False  # the previous result is valid until its first frame is replaced
         core.imwrite(output_path, cv2.cvtColor(composited, cv2.COLOR_RGB2BGR))
 
     def composite_removal_over_original(self, processed_frame, frame_number, points, crop_rect=None):
@@ -625,7 +624,6 @@ class RemovalManager(core.CallbackMixin):
 
         frame_count = core.VideoInfo.total_frames
         settings_mgr = get_settings_manager()
-        self.propagated = False
 
         # Determine frame range to process
         start_frame, end_frame, frames_to_process = core.get_frame_range()
@@ -707,11 +705,9 @@ class RemovalManager(core.CallbackMixin):
                     )
             except CancelledError:
                 tqdm.write("User cancelled ProPainterX processing.")
-                self.propagated = False
                 progress_dialog.close()
                 return 0
             except Exception:  # not only RuntimeError: numpy raises MemoryError if the RAM is full
-                self.propagated = False
                 progress_dialog.close()
                 raise
             finally:
