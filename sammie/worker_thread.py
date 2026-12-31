@@ -29,7 +29,8 @@ from sammie import core
 # The GPU runs behind Python, which can queue a lot of work in advance. Waiting for it
 # at these layers keeps the queue short, so there's little left to finish after Cancel.
 # For a new model, add the class names of its large repeated blocks.
-SYNC_MODULES = {"TransformerBlock", "TemporalSparseTransformerBlock", "WanResidualBlock"}
+SYNC_MODULES = {"TransformerBlock", "TemporalSparseTransformerBlock", "WanResidualBlock",
+                "BasicTransformerBlock", "TemporalBasicTransformerBlock"}
 
 
 class CancelledError(Exception):

@@ -6,6 +6,7 @@ import torch
 import gc
 from concurrent.futures import ThreadPoolExecutor
 from tqdm import tqdm
+from sammie.worker_thread import BackgroundJob, CancelledError
 from PySide6.QtWidgets import QProgressDialog, QApplication, QMessageBox
 from PySide6.QtCore import Qt
 from sammie import core
@@ -927,42 +928,38 @@ class VideoMaMaManager(MattingManager):
         
     def load_matting_model(self, load_to_cpu=False, parent_window=None):
         """
-        Load the VideoMaMa pipeline.
+        Download the VideoMaMa models if needed. run_matting() loads them
+        on the worker thread.
         """
+        self._load_device = self._prepare_device(load_to_cpu)
+        return ensure_models(["videomama", "svd_vae"], parent=parent_window)  # False if cancelled or failed
+
+    def _load_pipeline(self):
+        """Load the VideoMaMa pipeline. Safe to run on a worker thread."""
         from videomama.pipeline_svd_mask_numpy import VideoInferencePipeline
-
-        device = self._prepare_device(load_to_cpu)
-        settings_mgr = get_settings_manager()
-        matting_model = settings_mgr.get_session_setting("matany_model", "VideoMaMa")
-        max_size = settings_mgr.get_session_setting("matany_res", 0)
-        overlap = settings_mgr.get_session_setting("matany_overlap", 2)
-        batch_size = settings_mgr.get_session_setting("matany_chunk", 16)
-        combined = settings_mgr.get_session_setting("matany_combined", False)
-
-        if not ensure_models(["videomama", "svd_vae"], parent=parent_window):
-            return False  # user cancelled or download failed
 
         try:
             self.pipeline = VideoInferencePipeline(
                 base_model_path=os.path.join("checkpoints", "videomama"),
                 unet_checkpoint_path=os.path.join("checkpoints", "videomama"),
                 weight_dtype=torch.float16,
-                device=str(device),
+                device=str(self._load_device),
                 enable_model_cpu_offload=False,    # Not much benefit here, since the vae is a small model
                 vae_encode_chunk_size=1,          # Process VAE in small chunks, increasing doesnt help anything
                 attention_mode="auto",            # Use xformers if available, else SDPA
                 enable_vae_tiling=False,        # Tiling VAE is not worth it
                 enable_vae_slicing=True,          # Process VAE one image at a time
             )
-            print(f"Loaded {matting_model} model to {device} with max size {max_size}, overlap={overlap}, batch={batch_size}, and combined={combined}")
-            return True
-
         except Exception as e:
-            print(f"Error loading VideoMaMa pipeline: {e}")
-            self.pipeline = None
-            return False
+            # The pipeline raises IOError, which would be reported as a problem with the user's files
+            raise RuntimeError(f"The VideoMaMa model could not be loaded: {e}") from e
+        settings = get_settings_manager()
+        print(f"Loaded VideoMaMa model to {self._load_device} with "
+              f"max size {settings.get_session_setting('matany_res', 0)}, "
+              f"overlap={settings.get_session_setting('matany_overlap', 2)}, "
+              f"batch={settings.get_session_setting('matany_chunk', 16)}, "
+              f"combined={settings.get_session_setting('matany_combined', False)}")
 
-    @torch.inference_mode()
     def run_matting(self, points_list, parent_window, combined=False):
         """
         Run matting on all frames, using tracked segmentation data.
@@ -976,10 +973,6 @@ class VideoMaMaManager(MattingManager):
         Returns:
             int: 1 if successful, 0 if cancelled/failed
         """
-
-        if self.pipeline is None:
-            print("VideoMaMa model not loaded")
-            return 0
 
         core.DeviceManager.clear_cache()
         frame_count = core.VideoInfo.total_frames
@@ -1013,60 +1006,61 @@ class VideoMaMaManager(MattingManager):
         else:
             combine_ids = None
 
-        # Create the matting directory and delete the mattes this run replaces
-        self._prepare_matte_output(use_combined)
-
         # Calculate total operations for progress tracking
         total_operations = len(self._generate_windows(frames_to_process, batch_size, overlap)) * len(object_ids)
 
-        progress_dialog, pbar = self._make_progress_dialog(parent_window, total_operations, unit="batch")
-        operations_completed = 0
+        job = BackgroundJob(parent_window, title="Matting Progress", label="Loading VideoMaMa model...")
+        self._last_frame = None
+        output_prepared = False
+
+        @torch.inference_mode()  # per thread, so it must be applied to the function the worker runs
+        def task():
+            nonlocal output_prepared
+            # Weights loaded in inference mode made the UNet run at about half speed
+            with torch.inference_mode(False):
+                self._load_pipeline()
+            job.check_cancelled()
+
+            # Create the matting directory and delete the mattes this run replaces
+            output_prepared = True
+            self._prepare_matte_output(use_combined)
+
+            job.setLabelText("Running matting...")
+            job.setRange(0, 100)
+            operations_completed = 0
+            with tqdm(total=total_operations, desc="Matting Progress", unit="batch") as pbar:
+                # Process each object separately
+                for object_id in object_ids:
+                    job.check_cancelled()
+                    pbar.set_description(core.object_label(object_id).capitalize())
+                    operations_completed += self._process_object(
+                        object_id, start_frame, end_frame, overlap, batch_size, extension,
+                        job, pbar, operations_completed,
+                        total_operations, parent_window, combine_ids=combine_ids,
+                        enable_boundary_blend=enable_boundary_blend
+                    )
 
         try:
-            # Process each object separately
-            for object_id in object_ids:
-                if progress_dialog.wasCanceled():
-                    break
-
-                pbar.set_description(core.object_label(object_id).capitalize())
-                #pbar.write(f"Processing object {object_id}...")
-
-                batches_completed = self._process_object(
-                    object_id, start_frame, end_frame, overlap, batch_size, extension,
-                    progress_dialog, pbar, operations_completed,
-                    total_operations, parent_window, combine_ids=combine_ids,
-                    enable_boundary_blend=enable_boundary_blend
-                )
-
-                if batches_completed is None:  # cancelled or failed
-                    break
-
-                operations_completed += batches_completed
-
-        except Exception as e:
-            pbar.close()
-            progress_dialog.close()
-            self.propagated = False
-            raise
-
-        # Final cleanup
-        pbar.close()
-        core.DeviceManager.clear_cache()
-
-        if progress_dialog.wasCanceled():
+            job.run(task)
+        except CancelledError:
             print("Matting cancelled")
-            self.propagated = False
-            progress_dialog.close()
-            return 0
-        else:
-            progress_dialog.setValue(100)
-            if frame_count == frames_to_process:
-                self.propagated = True  # only set propagated to True if the entire video was processed
-            else:
+            if output_prepared:  # otherwise the previous mattes are untouched
                 self.propagated = False
-            print("Matting completed")
-            self._notify('matting_complete')
-            return 1
+            return 0
+        except Exception:
+            if output_prepared:
+                self.propagated = False
+            raise
+        finally:
+            core.DeviceManager.clear_cache()
+            # Always leave the slider showing the last frame actually processed
+            self._force_display_update(parent_window, self._last_frame)
+
+        # only set propagated to True if the entire video was processed
+        self.propagated = frame_count == frames_to_process
+        print("Matting completed")
+        self._notify('matting_complete')
+        return 1
 
     def _load_batch(self, abs_start, abs_end, object_id, extension,
                     combine_ids=None, crop_rect=None, process_size=None):
@@ -1179,7 +1173,7 @@ class VideoMaMaManager(MattingManager):
 
 
     def _process_object(self, object_id, start_frame, end_frame, overlap, batch_size, extension,
-                        progress_dialog, pbar, operations_completed, total_operations, parent_window,
+                        job, pbar, operations_completed, total_operations, parent_window,
                         combine_ids=None, enable_boundary_blend=True):
         """
         Process a single object across all frames using windowed batching.
@@ -1191,7 +1185,7 @@ class VideoMaMaManager(MattingManager):
             overlap: Overlap frames between batches
             batch_size: Number of frames per chunk sent to the model
             extension: Frame file extension
-            progress_dialog: Qt progress dialog
+            job: BackgroundJob running this, used for progress and cancelling
             pbar: tqdm progress bar
             operations_completed: Batches completed before this object (for progress math)
             total_operations: Total batch count across all objects
@@ -1201,7 +1195,7 @@ class VideoMaMaManager(MattingManager):
             enable_boundary_blend: Linearly blend overlap frames at chunk boundaries
  
         Returns:
-            int: Number of batches completed, or None if cancelled/failed
+            int: Number of batches completed (cancelling raises CancelledError)
         """
         frames_to_process = end_frame - start_frame + 1
         settings_mgr = get_settings_manager()
@@ -1219,15 +1213,13 @@ class VideoMaMaManager(MattingManager):
         # Compute a single crop rect covering all mask extents across the full frame range.
         # This is done once before any batch processing so every batch uses an identical
         # spatial region, keeping output consistent across chunk boundaries.
-        progress_dialog.setLabelText(f"{core.object_label(object_id).capitalize()}: Finding region of interest...")
-        QApplication.processEvents()
+        job.setLabelText(f"{core.object_label(object_id).capitalize()}: Finding region of interest...")
 
         label = core.object_label(object_id).capitalize()
 
         def on_bbox_progress(done, total):
-            progress_dialog.setLabelText(f"{label}: Finding region of interest... ({done}/{total})")
-            QApplication.processEvents()
-            return not progress_dialog.wasCanceled()
+            job.setLabelText(f"{label}: Finding region of interest... ({done}/{total})")
+            return not job.wasCanceled()
 
         bbox = core.find_mask_bbox(
             range(start_frame, end_frame + 1),
@@ -1236,8 +1228,7 @@ class VideoMaMaManager(MattingManager):
             on_progress=on_bbox_progress,
             stop_when=lambda box: core.compute_matting_crop_rect(box, (original_w, original_h)) is None,
         )
-        if bbox is False:
-            return None
+        job.check_cancelled()
         crop_rect = core.compute_matting_crop_rect(bbox, (original_w, original_h))
         process_size = None
 
@@ -1267,12 +1258,9 @@ class VideoMaMaManager(MattingManager):
         # Stores the last `overlap` committed alpha mattes at original resolution,
         # used for linear blending across the boundary after each non-first batch.
         prev_boundary_alphas = None
-        last_abs_frame = None
- 
+
         for batch_idx, (window_start, window_end) in enumerate(windows):
-            if progress_dialog.wasCanceled():
-                self._force_display_update(parent_window, last_abs_frame)
-                return None
+            job.check_cancelled()
  
             abs_start = start_frame + window_start
             abs_end = start_frame + window_end  # exclusive
@@ -1309,10 +1297,8 @@ class VideoMaMaManager(MattingManager):
             # -------------------------------
 
             def _on_pipeline_progress(step, total, desc):
-                progress_dialog.setLabelText(f"Batch {batch_idx + 1}/{len(windows)} — {desc}")
-                QApplication.processEvents()
-                if progress_dialog.wasCanceled():
-                    raise RuntimeError("USER_CANCELLED")
+                job.setLabelText(f"Batch {batch_idx + 1}/{len(windows)} — {desc}")
+                job.check_cancelled()
 
             device_type = core.DeviceManager.get_device().type 
             try:
@@ -1323,14 +1309,10 @@ class VideoMaMaManager(MattingManager):
                         seed=42,
                         progress_callback=_on_pipeline_progress,
                     )
-            except RuntimeError as e:
-                if str(e) == "USER_CANCELLED":
-                    self._force_display_update(parent_window, last_abs_frame)
-                    return None  # signals cancel upstream
+            except CancelledError:
                 raise
             except Exception as e:
                 pbar.write(f"Error in VideoMaMa inference for batch {batch_idx}: {e}")
-                self._force_display_update(parent_window, last_abs_frame)
                 raise
  
             # --- CAPTURE SOFT MASKS FOR NEXT BATCH ---
@@ -1393,13 +1375,9 @@ class VideoMaMaManager(MattingManager):
                 core.imwrite(mat_filename, final_alpha)
  
                 if abs_frame % display_update_frequency == 0:
-                    try:
-                        parent_window.frame_slider.setValue(abs_frame)
-                        QApplication.processEvents()
-                    except Exception:
-                        pass
+                    job.call_on_gui(parent_window.frame_slider.setValue, abs_frame)
 
-                last_abs_frame = abs_frame
+                self._last_frame = abs_frame
 
             prev_boundary_alphas = current_boundary_alphas if len(current_boundary_alphas) == overlap else None
  
@@ -1407,13 +1385,10 @@ class VideoMaMaManager(MattingManager):
             pbar.update(1)
             batches_completed += 1
             current_progress = int(((operations_completed + batches_completed) * 100) / max(total_operations, 1))
-            progress_dialog.setValue(min(current_progress, 99))
-            QApplication.processEvents()
+            job.setValue(min(current_progress, 99))
  
             core.DeviceManager.clear_cache()
 
-        # Always leave the slider showing the last frame actually processed.
-        self._force_display_update(parent_window, last_abs_frame)
         return batches_completed
 
 # ---------------------------------------------------------------------------
