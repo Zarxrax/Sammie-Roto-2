@@ -37,7 +37,7 @@ from sammie.model_downloader import ensure_models
 from sammie.gui_widgets import (
     ConsoleRedirect, ColorDisplayWidget, UpdateChecker, UpdateBanner, UpdateDialog, ClickableLabel,
     HotkeysHelpDialog, PointTable, ImageViewer, ColorPickerWidget,
-    FrameSlider, show_message_dialog
+    FrameSlider, show_message_dialog, MemoryIndicator
 )
 
 # ==================== VERSION ====================
@@ -1167,7 +1167,7 @@ class MainWindow(QMainWindow):
         progress.show()
         QApplication.processEvents()
         try:
-            core.DeviceManager.setup_device()
+            self.memory_indicator.start(core.DeviceManager.setup_device())
             try:
                 if not self.sam_manager.load_segmentation_model(parent_window=self):
                     print("No segmentation model is loaded. It will be downloaded when it is needed.")
@@ -1768,6 +1768,8 @@ class MainWindow(QMainWindow):
         self.status = QLabel("Ready")
         self.statusBar = QStatusBar()
         self.statusBar.addWidget(self.status)
+        self.memory_indicator = MemoryIndicator()
+        self.statusBar.addPermanentWidget(self.memory_indicator)  # bottom right
         self.setStatusBar(self.statusBar)
 
     def _setup_console_redirect(self):

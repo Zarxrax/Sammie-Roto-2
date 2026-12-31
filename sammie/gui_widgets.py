@@ -12,13 +12,18 @@ This module contains reusable UI components including:
 - PointTable: Table widget for displaying segmentation points
 - ImageViewer: Custom graphics view for image display with zoom/pan
 - FrameSlider: Custom QSlider with visual in/out point indicators and range highlighting
+- MemoryIndicator: Status bar readout of system-wide RAM and VRAM usage
 """
 
+import ctypes
+import math
 import os
 import re
 import threading
 import webbrowser
 import requests
+import psutil
+import torch
 from packaging import version
 from datetime import datetime
 from PySide6.QtWidgets import (
@@ -1368,3 +1373,76 @@ def show_message_dialog(parent_widget, title: str, message: str, type: str):
 
     msg_box.setIcon(dialog_config['icon'])
     msg_box.exec()
+
+
+GIB = 1024 ** 3
+
+
+class _CounterItem(ctypes.Structure):  # PDH_FMT_COUNTERVALUE_ITEM_W
+    _fields_ = [("name", ctypes.c_wchar_p), ("status", ctypes.c_uint32), ("value", ctypes.c_longlong)]
+
+
+class _WindowsVram:
+    """Dedicated GPU memory in use by all processes, from the Windows performance counters.
+
+    Needed because under Windows, PyTorch can leave out what other processes hold.
+    With several GPUs, the busiest one is reported.
+    """
+
+    def __init__(self):
+        self.pdh = ctypes.WinDLL("pdh")
+        self.query, self.counter = ctypes.c_void_p(), ctypes.c_void_p()
+        if (self.pdh.PdhOpenQueryW(None, 0, ctypes.byref(self.query)) or
+                self.pdh.PdhAddEnglishCounterW(self.query, r"\GPU Adapter Memory(*)\Dedicated Usage",
+                                               0, ctypes.byref(self.counter))):
+            raise OSError("GPU memory counter is not available")
+
+    def used(self):
+        size, count = ctypes.c_uint32(0), ctypes.c_uint32(0)
+        args = (self.counter, 0x400, ctypes.byref(size), ctypes.byref(count))  # 0x400 = 64-bit integer
+        self.pdh.PdhCollectQueryData(self.query)
+        self.pdh.PdhGetFormattedCounterArrayW(*args, None)  # get the buffer size
+        buffer = ctypes.create_string_buffer(size.value)
+        if self.pdh.PdhGetFormattedCounterArrayW(*args, buffer):
+            raise OSError("Could not read the GPU memory counter")
+        items = ctypes.cast(buffer, ctypes.POINTER(_CounterItem))
+        return max(items[i].value for i in range(count.value))
+
+
+class MemoryIndicator(QLabel):
+    """Shows 'RAM used/total' and, for CUDA, ROCm and XPU, 'VRAM used/total'.
+
+    CPU has no VRAM, and on MPS the GPU shares system RAM.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.gpu = None  # torch.cuda or torch.xpu
+        self.windows_vram = None
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+
+    def start(self, device):
+        """Begin updating. Call once the torch device has been set up."""
+        self.gpu = {"cuda": torch.cuda, "xpu": torch.xpu}.get(device.type)  # ROCm is "cuda"
+        if self.gpu and os.name == "nt":
+            try:
+                self.windows_vram = _WindowsVram()
+            except OSError as e:
+                print(f"VRAM indicator: {e}")
+                self.gpu = None
+        self.refresh()
+        self.timer.start(1000)
+
+    def refresh(self):
+        ram = psutil.virtual_memory()
+        text = f"RAM {(ram.total - ram.available) / GIB:.1f}/{math.ceil(ram.total / GIB)} GB   "
+        if self.gpu:
+            try:
+                free, total = self.gpu.mem_get_info()
+                used = self.windows_vram.used() if self.windows_vram else total - free
+                text += f"VRAM {used / GIB:.1f}/{math.ceil(total / GIB)} GB  "
+            except Exception as e:  # e.g. a driver that can't report memory
+                print(f"VRAM indicator disabled: {e}")
+                self.gpu = None
+        self.setText(text)
