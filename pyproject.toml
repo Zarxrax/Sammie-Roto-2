@@ -7,13 +7,13 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "opencv-python~=4.14",
     "PySide6-essentials==6.9.3",
-    "av==18.1.1",
+    "av~=19.2",
     "requests~=2.34",
     "tqdm~=4.70",
-    "OpenEXR~=3.4",
-    "diffusers~=0.39",
+    "OpenEXR~=3.5",
+    "diffusers~=0.44",
     "einops~=0.8",
-    "accelerate~=1.14",
+    "accelerate~=1.16", # required by diffusers for enable_model_cpu_offload()
 ]
 
 [project.optional-dependencies]
