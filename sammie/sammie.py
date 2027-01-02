@@ -1186,9 +1186,9 @@ def _load_video(video_file, parent_window, staging_dir, before_replace):
     stream = container.streams.video[0]
 
     # Enable threading in the decoder itself for faster demuxing
-    stream.thread_type = "AUTO"
+    stream.codec_context.thread_type = "AUTO"
 
-    width, height = stream.width, stream.height
+    width, height = stream.codec_context.width, stream.codec_context.height
     rate = stream.average_rate or stream.guessed_rate or stream.base_rate
     if rate:
         fps = float(rate)

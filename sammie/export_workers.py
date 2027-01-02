@@ -229,9 +229,9 @@ class VideoExportWorker(BaseExportWorker):
         needs_even_size = self.format.get_codec_name() in ('libx264', 'libx265')
         pad_right = VideoInfo.width % 2 if needs_even_size else 0
         pad_bottom = VideoInfo.height % 2 if needs_even_size else 0
-        stream.width = VideoInfo.width + pad_right
-        stream.height = VideoInfo.height + pad_bottom
-        stream.pix_fmt = self.format.get_pixel_format(has_alpha)
+        stream.codec_context.width = VideoInfo.width + pad_right
+        stream.codec_context.height = VideoInfo.height + pad_bottom
+        stream.codec_context.pix_fmt = self.format.get_pixel_format(has_alpha)
         stream.codec_context.sample_aspect_ratio = Fraction(VideoInfo.pixel_aspect)
         
         # Restore the source colorspace metadata onto the output stream
@@ -240,7 +240,7 @@ class VideoExportWorker(BaseExportWorker):
         primaries, transfer = COLOR_TAGS[src_cs]
 
         # Determine whether the output pixel format is YUV or RGB
-        is_yuv_output = not stream.pix_fmt.startswith(('rgb', 'rgba', 'bgr', 'bgra', 'gbr', 'abgr', 'argb'))
+        is_yuv_output = not stream.codec_context.pix_fmt.startswith(('rgb', 'rgba', 'bgr', 'bgra', 'gbr', 'abgr', 'argb'))
         output_range = 1 if is_yuv_output else 2  # limited for YUV, full for RGB
 
         stream.codec_context.color_primaries = primaries
@@ -252,7 +252,7 @@ class VideoExportWorker(BaseExportWorker):
         codec_options = self.format.get_codec_options(self.settings.quality, has_alpha)
         
         for key, value in codec_options.items():
-            stream.options[key] = value
+            stream.codec_context.options[key] = value
 
         writing = False  # until then, a file that is being replaced is still intact
 
@@ -298,7 +298,7 @@ class VideoExportWorker(BaseExportWorker):
                 # Force proper conversion to encoder format
                 if is_yuv_output:
                     av_frame = av_frame.reformat(
-                        format=stream.pix_fmt,
+                        format=stream.codec_context.pix_fmt,
                         src_colorspace=src_cs,
                         dst_colorspace=src_cs,
                         src_color_range=2,  # input is always full range RGB
